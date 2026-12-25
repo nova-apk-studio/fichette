@@ -176,6 +176,52 @@ Then write concise research notes per topic: what the references add, and where 
   return { ...result, sources, engine: `Claude (${model})`, cost };
 }
 
+/* ---------- Claude with your own plan, through Claude Code on this PC ---------- */
+const BRIDGE = { 'X-Fichette': '1' };
+// The helper runs on your laptop. The published app reaches it there; phones have none.
+const PUBLISHED = location.hostname === 'nova-apk-studio.github.io' && /Windows/.test(navigator.userAgent);
+const onThisPC = () => location.hostname === 'localhost' || PUBLISHED;
+const HELPER = PUBLISHED ? 'http://localhost:8791/' : '';
+
+async function planStatus() {
+  if (!onThisPC()) return { installed: false };
+  try { return await (await fetch(`${HELPER}claude/status`, { headers: BRIDGE })).json(); }
+  catch { return { installed: false }; }
+}
+
+async function generatePlan(doc, name, settings, language, onStep) {
+  if (doc.text.replace(/--- (Slide|Page) \d+ ---/g, '').trim().length < 40) throw new Error('This file has no readable text (a scan?). This option only reads text.');
+  const schema = obj({ ...FULL.properties, sources: arr(obj({ id: { type: 'integer' }, title: S, url: S })) });
+  const research = settings.research
+    ? 'Search the web to check and complete the main topics, preferring peer-reviewed papers, standards bodies, universities and official references. Search with general scientific terms only, never company names, part numbers or people from the document. List the pages you really used in "sources", and put their ids in "source_ids".'
+    : 'Build "going_further" from your own well-established knowledge; leave "sources" and "source_ids" empty.';
+  const start = await fetch(`${HELPER}claude/start`, {
+    method: 'POST', headers: BRIDGE,
+    body: JSON.stringify({
+      model: settings.model, research: settings.research, system: STYLE, schema: JSON.stringify(schema),
+      prompt: `<document name="${name}">\n${doc.text}\n</document>\nCreate the study material for this document: a summary, takeaways, a mind map, one fiche per topic (usually 5 to 15), 15 to 40 flashcards and 8 to 20 quiz questions. ${research} ${languageRule(language)}`,
+    }),
+  });
+  if (!start.ok) throw new Error('The link to Claude Code did not start. Restart your laptop and try again.');
+  const { id } = await start.json();
+  for (;;) {
+    await new Promise(r => setTimeout(r, 2000));
+    if (jobAbort?.signal.aborted) {
+      await fetch(`${HELPER}claude/stop?id=${id}`, { method: 'POST', headers: BRIDGE });
+      jobAbort.signal.throwIfAborted();
+    }
+    onStep('Claude is reading and writing your cards');
+    const job = await (await fetch(`${HELPER}claude/job?id=${id}`, { headers: BRIDGE })).json();
+    if (!job.done) continue;
+    let answer;
+    try { answer = JSON.parse(job.output); } catch { throw new Error(`Claude Code failed. ${job.error.slice(0, 300)}`); }
+    if (answer.is_error || !answer.structured_output) throw new Error(`Claude Code: ${String(answer.result || answer.subtype).slice(0, 300)}`);
+    const result = answer.structured_output;
+    result.sources = result.sources.filter(s => /^https?:\/\//.test(s.url));
+    return { ...result, engine: `Claude, your plan (${settings.model})`, cost: 0 };
+  }
+}
+
 /* ---------- Ollama, on this PC ---------- */
 const OLLAMA = 'http://localhost:11434';
 

@@ -16,3 +16,6 @@ work only on the computer.
 
 ## Never commit
 Documents, backup files or API keys.
+
+## Claude with your own plan
+On your own laptop, with the helper running (`Start Fichette.cmd`, or installed with `Install helper.ps1`), the app can use the Claude Code installed on your PC (sign in once with `claude auth login`). For public documents, and for your own use only.

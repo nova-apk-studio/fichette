@@ -2,7 +2,7 @@
 const CACHE = 'fichette-1';
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  const mine = url.origin === location.origin && !url.pathname.includes('/batch/');
+  const mine = url.origin === location.origin && !url.pathname.includes('/batch/') && !url.pathname.includes('/claude/');
   if (event.request.method !== 'GET' || !(mine || url.hostname === 'cdnjs.cloudflare.com')) return;
   event.respondWith(caches.open(CACHE).then(async cache => {
     try {

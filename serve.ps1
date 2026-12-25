@@ -62,6 +62,82 @@ function Convert-Slides($context) {
     }
 }
 
+# "Claude, your plan": runs the Claude Code installed on this PC, signed in with your own account.
+$claude = @((Join-Path $env:USERPROFILE '.local\bin\claude.exe'), (Get-Command claude.exe -ErrorAction SilentlyContinue).Source) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+$jobs = @{}
+function ConvertTo-Argument([string]$a) { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+function Start-Claude([string[]]$arguments, [string]$stdin) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $claude
+    $info.Arguments = ($arguments | ForEach-Object { ConvertTo-Argument $_ }) -join ' '
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.WorkingDirectory = [IO.Path]::GetTempPath()
+    # Always use your own sign-in, never a key or settings left in the environment.
+    @($info.EnvironmentVariables.Keys) | Where-Object { $_ -match '^(ANTHROPIC_|CLAUDE)' -and $_ -ne 'CLAUDE_CONFIG_DIR' } | ForEach-Object { $info.EnvironmentVariables.Remove($_) }
+    $p = [Diagnostics.Process]::Start($info)
+    $job = @{ process = $p; out = $p.StandardOutput.ReadToEndAsync(); err = $p.StandardError.ReadToEndAsync() }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($stdin)
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $p.StandardInput.Close()
+    return $job
+}
+function Send-Json($context, $value) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $value -Compress))
+    $context.Response.ContentType = 'application/json; charset=utf-8'
+    $context.Response.Headers.Add('Cache-Control', 'no-store')
+    $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+}
+function Invoke-Claude($context, $path) {
+    $request = $context.Request
+    # Only the app itself may ask: from this PC, or from your published copy of it. Other websites are refused.
+    $origin = $request.Headers['Origin']
+    $published = 'https://nova-apk-studio.github.io'
+    if ($origin -and $origin -ne "http://localhost:$port" -and $origin -ne $published) { $context.Response.StatusCode = 403; return }
+    if ($origin -eq $published) {
+        $context.Response.Headers.Add('Access-Control-Allow-Origin', $published)
+        if ($request.HttpMethod -eq 'OPTIONS') {   # the browser asks permission first
+            $context.Response.Headers.Add('Access-Control-Allow-Methods', 'GET, POST')
+            $context.Response.Headers.Add('Access-Control-Allow-Headers', 'X-Fichette')
+            $context.Response.Headers.Add('Access-Control-Allow-Private-Network', 'true')
+            $context.Response.StatusCode = 204; return
+        }
+    }
+    if ($request.Headers['X-Fichette'] -ne '1' -or ($request.HttpMethod -eq 'POST' -and -not $origin)) { $context.Response.StatusCode = 403; return }
+    if ($path -eq '/claude/status') {
+        $signedIn = $false
+        if ($claude) {
+            $job = Start-Claude @('auth', 'status') ''
+            if ($job.process.WaitForExit(20000)) { try { $signedIn = [bool](($job.out.Result | ConvertFrom-Json).loggedIn) } catch {} }
+        }
+        Send-Json $context @{ installed = [bool]$claude; signedIn = $signedIn }
+    } elseif ($path -eq '/claude/start' -and $request.HttpMethod -eq 'POST' -and $claude) {
+        $reader = New-Object IO.StreamReader($request.InputStream, [Text.Encoding]::UTF8)
+        $ask = $reader.ReadToEnd() | ConvertFrom-Json
+        if ($ask.model -notmatch '^claude-[a-z0-9-]+$') { $context.Response.StatusCode = 400; return }
+        # The document is untrusted: Claude gets no tools on this PC, at most web search.
+        $tools = if ($ask.research) { 'WebSearch' } else { '' }
+        $arguments = @('-p', '--output-format', 'json', '--model', $ask.model, '--safe-mode', '--strict-mcp-config', '--no-session-persistence',
+                       '--tools', $tools, '--system-prompt', $ask.system, '--json-schema', $ask.schema)
+        if ($tools) { $arguments += @('--allowedTools', $tools) }
+        $id = [guid]::NewGuid().ToString('N')
+        $jobs[$id] = Start-Claude $arguments $ask.prompt
+        Send-Json $context @{ id = $id }
+    } else {
+        $job = $jobs[[string]$request.QueryString['id']]
+        if (-not $job) { $context.Response.StatusCode = 404; return }
+        if ($path -eq '/claude/stop' -and $request.HttpMethod -eq 'POST') {
+            if (-not $job.process.HasExited) { $job.process.Kill() }
+            $jobs.Remove($request.QueryString['id']); Send-Json $context @{ stopped = $true }
+        } elseif ($path -eq '/claude/job') {
+            if (-not $job.process.HasExited) { Send-Json $context @{ done = $false }; return }
+            $jobs.Remove($request.QueryString['id'])
+            Send-Json $context @{ done = $true; output = [string]$job.out.Result; error = [string]$job.err.Result }
+        } else { $context.Response.StatusCode = 404 }
+    }
+}
+
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://localhost:$port/")
 try { $listener.Start() } catch { Write-Host "Fichette is already running."; if (-not $NoBrowser) { Start-Process "http://localhost:$port/" }; return }
@@ -71,6 +147,7 @@ while ($listener.IsListening) {
     $context = $listener.GetContext()
     try {
         if ($context.Request.HttpMethod -eq 'POST' -and $context.Request.Url.AbsolutePath -eq '/convert') { Convert-Slides $context; continue }
+        if ($context.Request.Url.AbsolutePath -like '/claude/*') { Invoke-Claude $context $context.Request.Url.AbsolutePath; continue }
         if ($context.Request.Url.AbsolutePath -like '/batch/*') { Invoke-Batch $context $context.Request.Url.AbsolutePath; continue }
         $name = $context.Request.Url.AbsolutePath.TrimStart('/')
         if ($name -eq '') { $name = 'index.html' }

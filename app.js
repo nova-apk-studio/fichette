@@ -10,9 +10,10 @@ const saveSettings = () => localStorage.setItem('fichette-settings', JSON.string
 const MODES = {
   none: { icon: '⚡', name: 'No AI', tag: 'Your own text, reorganised', where: 'Stays on this PC' },
   local: { icon: '🔒', name: 'AI on this PC', tag: 'Rewritten and quizzed, confidential', where: 'Stays on this PC' },
+  plan: { icon: '✨', name: 'Claude, your plan', tag: 'Automatic, no API key', where: 'Public documents only' },
   online: { icon: '🌍', name: 'Claude online', tag: 'Richest, with web references', where: 'Public documents only' },
 };
-const modeOf = d => d.id === 'demo' ? 'demo' : d.engine.startsWith('Claude') ? 'online' : d.engine.startsWith('No AI') ? 'none' : 'local';
+const modeOf = d => d.id === 'demo' ? 'demo' : d.engine.startsWith('Claude, your plan') ? 'plan' : d.engine.startsWith('Claude') ? 'online' : d.engine.startsWith('No AI') ? 'none' : 'local';
 const badge = mode => mode === 'demo'
   ? h('span', { className: 'badge demo' }, '✨ Example')
   : h('span', { className: `badge ${mode}` }, `${MODES[mode].icon} ${mode === 'none' ? 'Made without AI' : 'Made with ' + MODES[mode].name}`);
@@ -242,9 +243,11 @@ function workingPanel() {
 async function readiness() {
   let models = null;
   try { models = await localModels(); } catch { /* not running */ }
+  const plan = await planStatus();
   return {
     none: null,
     local: !models ? 'Ollama is not running' : !models.includes(settings.localModel) ? `Model ${settings.localModel} is not installed` : null,
+    plan: !onThisPC() ? 'Only on your laptop' : !plan.installed ? 'The helper is not running' : !plan.signedIn ? 'Claude Code is not signed in' : null,
     online: settings.apiKey ? null : 'Needs your Claude API key',
   };
 }
@@ -263,6 +266,7 @@ async function importPanel(folder) {
   const cards = Object.entries(MODES).map(([mode, m]) => h('button', {
     className: `mode ${mode}`,
     onclick: () => {
+      if (blocked[mode] && mode === 'plan') return toast(`: ${blocked[mode]}.`);
       if (blocked[mode]) { toast(`${m.name}: ${blocked[mode]}. See Settings.`); return go('settings'); }
       if (!chosen.length) return toast('First choose a file above, then pick how to process it.');
       importFiles(mode);
@@ -278,7 +282,7 @@ async function importPanel(folder) {
       h('button', { className: 'link', onclick: chooseFolder }, folder ? 'change' : 'choose where')));
 }
 
-async function importFiles(mode) { // 'none', 'local' or 'online'
+async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
   if (busy) return;
   const online = mode === 'online';
   // Ask for folder access now, while this click still counts as your permission.
@@ -306,10 +310,11 @@ async function importFiles(mode) { // 'none', 'local' or 'online'
       }
       busy.phase = 2; render();
       const result = online ? await generateOnline(doc, file.name, settings, settings.language, onStep)
+        : mode === 'plan' ? await generatePlan(doc, file.name, settings, settings.language, onStep)
         : mode === 'local' ? await generateLocal(doc, settings, settings.language, onStep)
         : generateWithoutAI(doc, file.name);
       busy.phase = 3; render();
-      const saved = { ...result, id: `d${Date.now()}`, fileName: file.name, created: Date.now(), confidential: !online, progress: {} };
+      const saved = { ...result, id: `d${Date.now()}`, fileName: file.name, created: Date.now(), confidential: !online && mode !== 'plan', progress: {} };
       await saveSource({ id: saved.id, file, pdf, pageTexts: splitPages(doc.text) });
       await saveDoc(saved);
       last = saved;
