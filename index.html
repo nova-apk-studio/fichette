@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page can only talk to Claude and to the AI on this PC. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: https://cdnjs.cloudflare.com; style-src 'self' file: 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.anthropic.com http://localhost:11434 http://127.0.0.1:11434; worker-src 'self' blob:; manifest-src 'self'">
+<title>Fichette — study cards from your documents</title>
+<link rel="stylesheet" href="style.css">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<meta name="theme-color" content="#1f1a3d">
+</head>
+<body>
+<header>
+  <button class="brand" data-go="library">🦉 <b>Fichette</b></button>
+  <button id="job" data-go="library" hidden></button>
+  <nav>
+    <button data-go="library">📚 My library</button>
+    <button data-go="settings">⚙️ Settings</button>
+  </nav>
+</header>
+<main id="view"></main>
+<aside id="reader" aria-label="Source document" hidden></aside>
+<div id="toast" role="status"></div>
+<!-- PDF reader (only used to read PDF text on your PC) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script src="extract.js"></script>
+<script src="ai.js"></script>
+<script src="noai.js"></script>
+<script src="demo.js"></script>
+<script src="source.js"></script>
+<script src="visuals.js"></script>
+<script src="backup.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
