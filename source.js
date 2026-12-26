@@ -4,11 +4,12 @@
 /* PowerPoint → PDF, done by the PowerPoint on this PC through the local launcher. */
 async function slidesToPdf(file, signal) {
   const ext = file.name.split('.').pop().toLowerCase();
-  const res = await fetch(`/convert?ext=${ext}`, { method: 'POST', headers: { 'X-Fichette': '1' }, body: file, signal });
-  if (!res.ok) throw new Error('PowerPoint could not convert this deck.');
+  let res;
+  try { res = await fetch(`${HELPER}convert?ext=${ext}`, { method: 'POST', headers: { 'X-Fichette': '1' }, body: file, signal }); }
+  catch (e) { signal?.throwIfAborted(); throw new Error('PowerPoint could not be reached: the helper on your laptop is not running.'); }
+  if (!res.ok) throw new Error(`PowerPoint could not convert this deck. ${res.status === 500 ? (await res.text()).slice(0, 200) : 'Restart your laptop to update the helper.'}`);
   return new Blob([await res.arrayBuffer()], { type: 'application/pdf' });
 }
-
 const splitPages = text => text.split(/^--- (?:Slide|Page) \d+ ---$/m).slice(1).map(t => t.trim());
 const isPdfName = name => /\.pdf$/i.test(name);
 const unitOf = name => /\.pptx?$/i.test(name) ? 'Slide' : 'Page';

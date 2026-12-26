@@ -213,3 +213,8 @@ progress { width: 100%; height: 10px; accent-color: var(--violet); margin-bottom
 .file-row small { grid-column: 1; }
 .file-row .pub { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 13px; }
 .flag { color: #b42318; font-weight: 600; }
+.report .tally { font-weight: 700; white-space: pre-wrap; }
+.report .next { border: 1px solid var(--line); border-radius: 12px; padding: 4px 14px 14px; margin: 10px 0; }
+.report details { margin: 8px 0; }
+.report li { font-size: 14px; overflow-wrap: anywhere; }
+.report .row { flex-wrap: wrap; }

@@ -30,8 +30,19 @@ function Invoke-Batch($context, $path) {
 # Turns a PowerPoint into a PDF with the PowerPoint installed on this PC, so slides can be read in the app.
 function Convert-Slides($context) {
     $request = $context.Request
-    # Only the app itself may ask: other websites cannot send this header from their own address.
-    if ($request.Headers['Origin'] -ne "http://localhost:$port" -or $request.Headers['X-Fichette'] -ne '1') { $context.Response.StatusCode = 403; return }
+    # Only the app itself may ask: from this PC or your published copy. Other websites are refused.
+    $origin = $request.Headers['Origin']
+    $published = 'https://nova-apk-studio.github.io'
+    if ($origin -eq $published) {
+        $context.Response.Headers.Add('Access-Control-Allow-Origin', $published)
+        if ($request.HttpMethod -eq 'OPTIONS') {
+            $context.Response.Headers.Add('Access-Control-Allow-Methods', 'POST')
+            $context.Response.Headers.Add('Access-Control-Allow-Headers', 'X-Fichette, Content-Type')
+            $context.Response.Headers.Add('Access-Control-Allow-Private-Network', 'true')
+            $context.Response.StatusCode = 204; return
+        }
+    }
+    if (($origin -ne "http://localhost:$port" -and $origin -ne $published) -or $request.Headers['X-Fichette'] -ne '1' -or $request.HttpMethod -ne 'POST') { $context.Response.StatusCode = 403; return }
     $ext = if ($request.QueryString['ext'] -eq 'ppt') { 'ppt' } else { 'pptx' }
     $base = Join-Path ([IO.Path]::GetTempPath()) ("fichette-" + [guid]::NewGuid())
     $in = "$base.$ext"; $out = "$base.pdf"
@@ -57,6 +68,8 @@ function Convert-Slides($context) {
     } catch {
         Write-Host "Slide conversion failed: $_"
         $context.Response.StatusCode = 500
+        $why = [Text.Encoding]::UTF8.GetBytes([string]$_.Exception.Message)
+        $context.Response.OutputStream.Write($why, 0, $why.Length)
     } finally {
         Remove-Item $in, $out -Force -ErrorAction SilentlyContinue
     }
@@ -146,7 +159,7 @@ if (-not $NoBrowser) { Start-Process "http://localhost:$port/" }
 while ($listener.IsListening) {
     $context = $listener.GetContext()
     try {
-        if ($context.Request.HttpMethod -eq 'POST' -and $context.Request.Url.AbsolutePath -eq '/convert') { Convert-Slides $context; continue }
+        if ($context.Request.Url.AbsolutePath -eq '/convert') { Convert-Slides $context; continue }
         if ($context.Request.Url.AbsolutePath -like '/claude/*') { Invoke-Claude $context $context.Request.Url.AbsolutePath; continue }
         if ($context.Request.Url.AbsolutePath -like '/batch/*') { Invoke-Batch $context $context.Request.Url.AbsolutePath; continue }
         $name = $context.Request.Url.AbsolutePath.TrimStart('/')

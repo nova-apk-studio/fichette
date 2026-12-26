@@ -197,7 +197,7 @@ function grade(d, i, level) { // 0 forgot, 1 hard, 2 got it
 let route = { page: 'library' };
 let busy = null; // { name, mode, step, phase, started }
 let chosen = [];
-let failures = [];
+let report = null; // what happened during the last import
 
 function go(page, extra = {}) { closeReader(); route = { page, ...extra }; render(); window.scrollTo(0, 0); }
 document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
@@ -287,19 +287,35 @@ async function importPanel(folder) {
       h('button', { className: 'link', onclick: chooseFolder }, folder ? 'change' : 'choose where')));
 }
 
-function importFiles(mode) { // 'none', 'local' or 'plan'
+/* A file is "done" if the library already has it: same name, and same size when we know it. */
+const baseName = name => name.split('/').pop().toLowerCase();
+const doneIn = (docs, file, name) => docs.find(d => baseName(d.fileName) === baseName(name) && (!d.fileSize || d.fileSize === file.size));
+const CLAUDE_LIMIT = /(hit|reached) your [^·.]*limit|usage limit|rate.?limit/i;
+const SCANNED = /no readable text/i;
+const saveWaiting = items => store('meta', 'readwrite', s => items.length ? s.put({ items }, 'waiting') : s.delete('waiting'));
+const loadWaiting = async () => (await store('meta', 'readonly', s => s.get('waiting')))?.items || [];
+
+async function importFiles(mode) { // 'none', 'local' or 'plan'
   const files = chosen; chosen = [];
-  return runQueue(files.map(file => ({ file, name: file.name, mode })));
+  const docs = await allDocs(), queue = [], skipped = [];
+  for (const file of files) {
+    if (!doneIn(docs, file, file.name) || confirm(`“${file.name}” is already in your library.\n\nOK: make it again. Cancel: skip it.`)) queue.push({ file, name: file.name, mode });
+    else skipped.push(file.name);
+  }
+  return runQueue(queue, skipped);
 }
 
-async function runQueue(queue) {
+async function runQueue(queue, skipped = []) {
   if (busy) return;
   // Ask for folder access now, while this click still counts as your permission.
   try { await (await libraryFolder())?.requestPermission({ mode: 'readwrite' }); } catch { /* asked again on export */ }
   navigator.storage?.persist?.();
-  failures = [];
-  let last = null;
-  for (const [at, { file, name, mode }] of queue.entries()) {
+  const run = report = { done: [], skipped, failed: [], waiting: [], stopped: [], limit: '' };
+  // Files still waiting from before stay listed unless this run takes them.
+  const earlier = (await loadWaiting()).filter(w => !queue.some(q => q.name === w.name));
+  for (const [at, item] of queue.entries()) {
+    const { file, name, mode } = item;
+    if (mode === 'plan' && run.limit) { run.waiting.push(item); continue; } // Claude said stop: do not try the rest
     jobAbort = new AbortController();
     busy = { name: queue.length > 1 ? `${at + 1} of ${queue.length} · ${file.name}` : file.name, mode, step: 'Opening the file', phase: 0, started: Date.now() };
     refreshJob(); render();
@@ -310,7 +326,12 @@ async function runQueue(queue) {
       // Old .ppt decks can only be read after PowerPoint converts them.
       if (ext === 'ppt') { onStep('PowerPoint is converting the old .ppt file'); pdf = await slidesToPdf(file, jobAbort.signal); }
       const readable = ext === 'ppt' ? new File([pdf], file.name.replace(/\.ppt$/i, '.pdf')) : file;
-      const doc = await readDocument(readable, false, onStep);
+      let doc;
+      try { doc = await readDocument(readable, false, onStep); }
+      catch (e) {
+        if (mode !== 'local' || !pdf || !SCANNED.test(e.message)) throw e;
+        doc = await readScan(pdf, settings, onStep);
+      }
       busy.phase = 1; render();
       if (!pdf && ext.startsWith('ppt')) {
         onStep('PowerPoint is preparing the slide pictures');
@@ -322,23 +343,61 @@ async function runQueue(queue) {
         : mode === 'local' ? await generateLocal(doc, settings, settings.language, onStep)
         : generateWithoutAI(doc, file.name);
       busy.phase = 3; render();
-      const saved = { ...result, id: `d${Date.now()}`, fileName: name, created: Date.now(), confidential: mode !== 'plan', progress: {} };
+      const saved = { ...result, id: `d${Date.now()}`, fileName: name, fileSize: file.size, created: Date.now(), confidential: mode !== 'plan', progress: {} };
       await saveSource({ id: saved.id, file, pdf, pageTexts: splitPages(doc.text) });
       await saveDoc(saved);
-      last = saved;
-      try { await exportToFolder(saved); } catch (e) { failures.push(`${file.name}: saved in the app, but the folder could not be written (${e.message})`); }
+      const entry = { id: saved.id, name, mode };
+      run.done.push(entry);
+      try { await exportToFolder(saved); } catch (e) { entry.note = `saved in the app, but not in the folder (${e.message})`; }
     } catch (e) {
       console.error(e);
-      failures.push(jobAbort.signal.aborted ? `${file.name}: stopped. Nothing was saved.` : `${file.name}: ${e.message}`);
-      if (jobAbort.signal.aborted) break;
+      if (jobAbort.signal.aborted) { run.stopped = queue.slice(at).map(q => q.name); break; }
+      if (mode === 'plan' && CLAUDE_LIMIT.test(e.message)) { run.limit = e.message.replace(/^Claude Code:\s*/, ''); run.waiting.push(item); }
+      else run.failed.push({ ...item, why: SCANNED.test(e.message) ? 'Scanned pages, no text to read' : e.message, scan: SCANNED.test(e.message) && mode !== 'local' });
     }
   }
   busy = null; jobAbort = null;
+  await saveWaiting([...earlier, ...run.waiting]);
   refreshJob();
-  if (last && !failures.length) toast('Your cards are ready! 🎉');
+  if (run.done.length && !run.failed.length && !run.waiting.length) toast('Your cards are ready! 🎉');
   render();
 }
 
+async function startQueue(queue) {
+  const blocked = await readiness();
+  const stuck = queue.find(q => blocked[q.mode]);
+  if (stuck) return toast(`${MODES[stuck.mode].name}: ${blocked[stuck.mode]}.`);
+  const sent = queue.filter(q => q.mode === 'plan'), risky = sent.filter(q => q.reasons?.length).length;
+  if (sent.length && !confirm(`${sent.length} document(s) will be sent to Anthropic.${risky ? `\n\nWARNING: ${risky} of them show signs of being confidential.` : ''}\n\nThis cannot be undone. Continue?`)) return;
+  runQueue(queue);
+}
+
+function reportPanel(waiting) {
+  if (!report && !waiting.length) return null;
+  const r = report || { done: [], skipped: [], failed: [], stopped: [], limit: '' };
+  const group = (title, rows, open) => rows.length > 0 && h('details', { open }, h('summary', {}, h('b', {}, `${title} (${rows.length})`)), h('ul', {}, rows.map(x => h('li', {}, x))));
+  const reasons = [...new Set(r.failed.map(f => f.why))];
+  const scans = r.failed.filter(f => f.scan), others = r.failed.filter(f => !f.scan);
+  const button = (label, onclick, ghost) => h('button', { className: ghost ? 'btn ghost' : 'btn', onclick }, label);
+  return h('section', { className: 'panel report' },
+    h('h2', {}, '📋 Import summary'),
+    h('p', { className: 'tally' }, [`✅ ${r.done.length} made`, `⏭️ ${r.skipped.length} skipped`, `⏳ ${waiting.length} waiting`, `❌ ${r.failed.length} failed`, r.stopped.length && `⏹ ${r.stopped.length} stopped`].filter(Boolean).join('   ')),
+    waiting.length > 0 && h('div', { className: 'next' },
+      h('p', {}, h('b', {}, `${waiting.length} file(s) are waiting for Claude. `), (r.limit || 'Your Claude plan limit was reached').replace(/\.?$/, '.'), ' They are kept here, even if you close the app.'),
+      h('div', { className: 'row' },
+        button('▶️ Continue with Claude', () => startQueue(waiting)),
+        button('Do them without AI now', () => startQueue(waiting.map(w => ({ ...w, mode: 'none' }))), true),
+        button('Forget them', async () => { await saveWaiting([]); render(); }, true))),
+    group('⏳ Waiting', waiting.map(w => w.name)),
+    reasons.map(why => group(`❌ ${why}`, r.failed.filter(f => f.why === why).map(f => f.name), true)),
+    r.failed.length > 0 && h('div', { className: 'row' },
+      scans.length > 0 && button(`🔍 Read ${scans.length} scan(s) with the AI on this PC`, () => startQueue(scans.map(f => ({ ...f, mode: 'local' })))),
+      others.length > 0 && button(`🔁 Try the ${others.length} other(s) again`, () => startQueue(others), true)),
+    group('✅ Made', r.done.map(d => h('span', {}, h('button', { className: 'link', onclick: () => go('doc', { id: d.id, tab: 'summary' }) }, d.name), ` · ${MODES[d.mode].name}${d.note ? ` · ${d.note}` : ''}`))),
+    group('⏭️ Already in your library, not read again', r.skipped),
+    group('⏹ Stopped, not done', r.stopped),
+    report && button('Close summary', () => { report = null; render(); }, true));
+}
 /* ---------- ChatGPT: send the question from your app, paste the answer back ---------- */
 async function prepareChatgpt() {
   const [file] = chosen;
@@ -400,24 +459,33 @@ const MARKERS = [
 ];
 let folderJob = null;
 
+/* Reads one file on this PC to look for signs that it is confidential. */
+async function checkRow(row) {
+  let text = '', unread = false;
+  if (row.file.name.toLowerCase().endsWith('.ppt')) unread = true;
+  else try { text = (await readDocument(row.file, false, () => {})).text; } catch { unread = true; }
+  Object.assign(row, { checked: true, unread, reasons: MARKERS.filter(([re]) => re.test(`${row.name}\n${text}`)).map(([, why]) => why) });
+}
+
 async function scanFolder(list) {
   const all = [...list].filter(f => !f.name.startsWith('~$'));
   const files = all.filter(f => READABLE.includes(f.name.split('.').pop().toLowerCase()));
   if (!files.length) return toast('No PDF, PowerPoint, Word or text file in this folder.');
-  const have = new Set((await allDocs()).map(d => d.fileName));
-  const job = folderJob = { ignored: all.length - files.length, rows: [], status: '', own: 'none', shared: 'plan' };
-  render();
-  for (const [i, file] of files.entries()) {
-    if (folderJob !== job) return; // cancelled
-    job.status = `Checking ${i + 1} of ${files.length} on this PC…`;
-    const line = document.getElementById('scan');
-    if (line) line.textContent = job.status;
+  const docs = await allDocs(), waiting = new Set((await loadWaiting()).map(w => w.name));
+  const job = folderJob = { ignored: all.length - files.length, rows: [], status: '', own: 'none', shared: 'plan', showDone: false };
+  job.rows = files.map(file => {
     const name = (file.webkitRelativePath || file.name).split('/').slice(file.webkitRelativePath ? 1 : 0).join('/');
-    let text = '', unread = false;
-    if (file.name.toLowerCase().endsWith('.ppt')) unread = true;
-    else try { text = (await readDocument(file, false, () => {})).text; } catch { unread = true; }
-    const reasons = MARKERS.filter(([re]) => re.test(`${name}\n${text}`)).map(([, why]) => why);
-    job.rows.push({ file, name, reasons, unread, public: false, done: have.has(name), include: !have.has(name) });
+    const done = !!doneIn(docs, file, name);
+    return { file, name, done, waiting: waiting.has(name), reasons: [], checked: false, unread: false, public: false, include: !done };
+  });
+  render();
+  const fresh = job.rows.filter(r => !r.done); // files already done are not read again
+  for (const [i, row] of fresh.entries()) {
+    if (folderJob !== job) return; // cancelled
+    job.status = `Checking ${i + 1} of ${fresh.length} new files on this PC…`;
+    const line = document.getElementById('scan');
+    if (line) line.textContent = job.status; else render();
+    await checkRow(row);
   }
   job.status = '';
   render();
@@ -433,33 +501,39 @@ function folderPanel(job) {
   };
   const engine = (key, label, options) => h('label', { className: 'field' }, h('b', {}, label),
     h('select', { onchange: e => job[key] = e.target.value }, options.map(([value, text]) => h('option', { value, selected: job[key] === value }, text))));
-  const rows = job.rows.map(r => h('div', { className: 'file-row' },
-    h('label', {}, h('input', { type: 'checkbox', checked: r.include, onchange: e => { r.include = e.target.checked; count(); } }), h('b', {}, r.name)),
-    h('small', { className: r.reasons.length ? 'flag' : 'muted' }, [r.done && 'already in your library', r.unread && 'could not be checked', r.reasons.join(', ') || (!r.unread && 'no warning sign found')].filter(Boolean).join(' · ')),
-    h('label', { className: 'pub' }, h('input', { type: 'checkbox', checked: r.public, disabled: r.unread, onchange: e => { r.public = e.target.checked; count(); } }), 'public')));
+  const line = r => h('div', { className: 'file-row' },
+    h('label', {}, h('input', { type: 'checkbox', checked: r.include, onchange: async e => {
+      r.include = e.target.checked;
+      if (r.include && !r.checked) { await checkRow(r); return render(); }
+      count();
+    } }), h('b', {}, r.name)),
+    h('small', { className: r.reasons.length ? 'flag' : 'muted' }, [r.done && 'already done', r.waiting && 'was waiting for Claude', r.unread && 'could not be checked', r.reasons.join(', ') || (r.checked && !r.unread && 'no warning sign found')].filter(Boolean).join(' · ')),
+    h('label', { className: 'pub' }, h('input', { type: 'checkbox', checked: r.public, disabled: r.unread || !r.checked, onchange: e => { r.public = e.target.checked; count(); } }), 'public'));
+  const fresh = job.rows.filter(r => !r.done), done = job.rows.filter(r => r.done);
   count();
   return h('section', { className: 'panel' },
     h('h2', {}, '📁 Check before importing'),
-    h('p', {}, 'Every file is treated as confidential. Tick “public” only for documents you may send outside: a file without a warning sign can still be confidential.'),
+    h('p', {}, h('b', {}, `${fresh.length} new, ${done.length} already done.`), ' Every file is treated as confidential. Tick “public” only for documents you may send outside: a file without a warning sign can still be confidential.'),
     job.ignored > 0 && h('p', { className: 'muted' }, `${job.ignored} other files (pictures, programs, old .doc…) are left out.`),
-    h('div', { className: 'file-list' }, rows),
-    engine('own', 'Confidential files (stay on this PC)', [['none', 'No AI: fast, your own text'], ['local', 'AI on this PC: better, several minutes or more per file']]),
+    fresh.length > 0 && h('div', { className: 'file-list' }, fresh.map(line)),
+    done.length > 0 && h('details', { open: job.showDone, ontoggle: e => job.showDone = e.target.open }, h('summary', {}, `Already done (${done.length}): tick one only to make it again`), h('div', { className: 'file-list' }, done.map(line))),
+    engine('own', 'Confidential files (stay on this PC)', [['none', 'No AI: fast, your own text'], ['local', 'AI on this PC: better, also reads scans, slower']]),
     engine('shared', 'Files you marked public', [['plan', 'Claude, your plan (sent to Anthropic)'], ['none', 'No AI'], ['local', 'AI on this PC']]),
     summary,
-    h('p', { className: 'muted' }, 'Keep the app open. You can stop at any time: choose the same folder again and what is already done is skipped.'),
+    h('p', { className: 'muted' }, 'Keep the app open. Files already done are never read again unless you tick them.'),
     h('div', { className: 'row' }, h('button', { className: 'btn', onclick: async () => {
       const queue = job.rows.filter(r => r.include).map(r => ({ file: r.file, name: r.name, mode: r.public ? job.shared : job.own, reasons: r.reasons }));
-      if (!queue.length) return toast('Nothing is ticked.');
+      if (!queue.length) return toast('Nothing new to import.');
+      const skipped = job.rows.filter(r => r.done && !r.include).map(r => r.name);
       const blocked = await readiness();
       const stuck = queue.find(q => blocked[q.mode]);
       if (stuck) return toast(`${MODES[stuck.mode].name}: ${blocked[stuck.mode]}.`);
       const sent = queue.filter(q => q.mode === 'plan'), risky = sent.filter(q => q.reasons.length).length;
       if (sent.length && !confirm(`${sent.length} document(s) will be sent to Anthropic.${risky ? `\n\nWARNING: ${risky} of them show signs of being confidential.` : ''}\n\nThis cannot be undone. Continue?`)) return;
       folderJob = null;
-      runQueue(queue);
+      runQueue(queue, skipped);
     } }, '▶️ Start'), cancel));
 }
-
 /* ---------- categories: the folder a document came from, or your own choice ---------- */
 function categoryOf(d) {
   if (d.category) return d.category;
@@ -492,7 +566,7 @@ async function libraryView() {
     h('section', { className: 'hero' },
       h('div', {}, h('h1', {}, 'Learn something today'), h('p', {}, 'Turn your documents into cards, mind maps and quizzes, and always keep the source one click away.')),
       h('div', { className: 'stats' }, stat(docs.length, 'documents'), stat(docs.reduce((n, d) => n + d.fiches.length, 0), 'cards'), stat(due, 'flashcards to review'))),
-    failures.map(f => h('p', { className: 'error' }, '⚠️ ', f)),
+    busy ? null : reportPanel(await loadWaiting()),
     await importPanel(folder),
     h('h2', { className: 'section-title' }, 'My library'),
     shelves(list, tiles),

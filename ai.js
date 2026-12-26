@@ -198,6 +198,32 @@ function chunk(text, size = 14000) {
   return parts;
 }
 
+/* Scanned PDFs have no text: the local AI looks at each page. Nothing leaves this PC. */
+async function readScan(file, settings, onStep) {
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
+  if (pdf.numPages > 30) throw new Error(`This scan has ${pdf.numPages} pages; 30 is the most that can be read this way. Split it first.`);
+  const out = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    onStep(`Looking at scanned page ${i} of ${pdf.numPages}`);
+    const page = await pdf.getPage(i);
+    const size = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(2, 1400 / Math.max(size.width, size.height)) });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width; canvas.height = viewport.height;
+    // 'print' keeps drawing when the app is in the background; the default waits for the screen.
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport, intent: 'print' }).promise;
+    const res = await fetch(`${OLLAMA}/api/chat`, {
+      method: 'POST', signal: jobAbort?.signal,
+      body: JSON.stringify({ model: settings.localModel, stream: false, options: { temperature: 0 }, messages: [{ role: 'user',
+        content: 'Write out all the text on this page, in its own language. Then describe any diagram in two sentences. Add nothing else.',
+        images: [canvas.toDataURL('image/jpeg', 0.85).split(',')[1]] }] }),
+    });
+    if (!res.ok) throw new Error(`The AI on your PC could not look at this page (${res.status}).`);
+    out.push(`--- Page ${i} ---\n${(await res.json()).message.content}`);
+  }
+  return { text: out.join('\n'), pages: pdf.numPages };
+}
+
 async function generateLocal(doc, settings, language, onStep) {
   try { await localModels(); }
   catch { throw new Error('The AI on your PC is not reachable. Install and start Ollama (see Settings). Your document was not sent anywhere.'); }
