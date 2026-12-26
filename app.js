@@ -3,7 +3,7 @@
 
 const $view = document.getElementById('view');
 const settings = Object.assign(
-  { apiKey: '', model: 'claude-opus-5-6', research: true, language: 'auto', localModel: 'gemma3:12b' },
+  { model: 'claude-opus-5-6', research: true, language: 'auto', localModel: 'gemma3:12b' },
   JSON.parse(localStorage.getItem('fichette-settings') || '{}'));
 const saveSettings = () => localStorage.setItem('fichette-settings', JSON.stringify(settings));
 
@@ -11,9 +11,10 @@ const MODES = {
   none: { icon: '⚡', name: 'No AI', tag: 'Your own text, reorganised', where: 'Stays on this PC' },
   local: { icon: '🔒', name: 'AI on this PC', tag: 'Rewritten and quizzed, confidential', where: 'Stays on this PC' },
   plan: { icon: '✨', name: 'Claude, your plan', tag: 'Automatic, no API key', where: 'Public documents only' },
-  online: { icon: '🌍', name: 'Claude online', tag: 'Richest, with web references', where: 'Public documents only' },
+  chatgpt: { icon: '💬', name: 'ChatGPT', tag: 'Your own app: send, then paste the answer', where: 'Public documents only' },
+  online: { hidden: true, icon: '🌍', name: 'Claude online', tag: 'Richest, with web references', where: 'Public documents only' },
 };
-const modeOf = d => d.id === 'demo' ? 'demo' : d.engine.startsWith('Claude, your plan') ? 'plan' : d.engine.startsWith('Claude') ? 'online' : d.engine.startsWith('No AI') ? 'none' : 'local';
+const modeOf = d => d.id === 'demo' ? 'demo' : d.engine === 'ChatGPT' ? 'chatgpt' : d.engine.startsWith('Claude, your plan') ? 'plan' : d.engine.startsWith('Claude') ? 'online' : d.engine.startsWith('No AI') ? 'none' : 'local';
 const badge = mode => mode === 'demo'
   ? h('span', { className: 'badge demo' }, '✨ Example')
   : h('span', { className: `badge ${mode}` }, `${MODES[mode].icon} ${mode === 'none' ? 'Made without AI' : 'Made with ' + MODES[mode].name}`);
@@ -201,12 +202,13 @@ let failures = [];
 function go(page, extra = {}) { closeReader(); route = { page, ...extra }; render(); window.scrollTo(0, 0); }
 document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
 
+let renders = 0;
 async function render() {
-  const current = route;
+  const current = route, turn = ++renders;
   const nodes = current.page === 'settings' ? await settingsView()
     : current.page === 'doc' ? await docView()
     : await libraryView();
-  if (current === route) $view.replaceChildren(...nodes.flat().filter(Boolean));
+  if (turn === renders) $view.replaceChildren(...nodes.flat().filter(Boolean));
 }
 
 /* ---------- import ---------- */
@@ -248,12 +250,13 @@ async function readiness() {
     none: null,
     local: !models ? 'Ollama is not running' : !models.includes(settings.localModel) ? `Model ${settings.localModel} is not installed` : null,
     plan: !onThisPC() ? 'Only on your laptop' : !plan.installed ? 'The helper is not running' : !plan.signedIn ? 'Claude Code is not signed in' : null,
-    online: settings.apiKey ? null : 'Needs your Claude API key',
   };
 }
 
 async function importPanel(folder) {
   if (busy) return workingPanel();
+  const pending = await store('meta', 'readonly', s => s.get('chatgpt'));
+  if (pending) return chatgptPanel(pending);
   const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt', multiple: true, hidden: true, onchange: () => { chosen = [...input.files]; render(); } });
   const drop = h('label', { className: chosen.length ? 'drop small' : 'drop' }, input, h('span', { className: 'drop-icon' }, '📥'),
     h('span', {}, h('b', {}, chosen.length ? chosen.map(f => f.name).join(', ') : 'Drop a PDF or PowerPoint here'),
@@ -263,13 +266,13 @@ async function importPanel(folder) {
   drop.addEventListener('drop', e => { e.preventDefault(); chosen = [...e.dataTransfer.files]; render(); });
 
   const blocked = await readiness();
-  const cards = Object.entries(MODES).map(([mode, m]) => h('button', {
+  const cards = Object.entries(MODES).filter(([, m]) => !m.hidden).map(([mode, m]) => h('button', {
     className: `mode ${mode}`,
     onclick: () => {
       if (blocked[mode] && mode === 'plan') return toast(`: ${blocked[mode]}.`);
       if (blocked[mode]) { toast(`${m.name}: ${blocked[mode]}. See Settings.`); return go('settings'); }
       if (!chosen.length) return toast('First choose a file above, then pick how to process it.');
-      importFiles(mode);
+      mode === 'chatgpt' ? prepareChatgpt() : importFiles(mode);
     },
   },
     h('span', { className: 'mode-icon' }, m.icon), h('b', {}, m.name), h('span', {}, m.tag), h('small', {}, m.where),
@@ -284,7 +287,6 @@ async function importPanel(folder) {
 
 async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
   if (busy) return;
-  const online = mode === 'online';
   // Ask for folder access now, while this click still counts as your permission.
   try { await (await libraryFolder())?.requestPermission({ mode: 'readwrite' }); } catch { /* asked again on export */ }
   navigator.storage?.persist?.();
@@ -301,7 +303,7 @@ async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
       // Old .ppt decks can only be read after PowerPoint converts them.
       if (ext === 'ppt') { onStep('PowerPoint is converting the old .ppt file'); pdf = await slidesToPdf(file, jobAbort.signal); }
       const readable = ext === 'ppt' ? new File([pdf], file.name.replace(/\.ppt$/i, '.pdf')) : file;
-      const doc = await readDocument(readable, online, onStep);
+      const doc = await readDocument(readable, false, onStep);
       busy.phase = 1; render();
       if (!pdf) {
         onStep('PowerPoint is preparing the slide pictures');
@@ -309,12 +311,11 @@ async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
         catch (e) { jobAbort.signal.throwIfAborted(); console.warn(e); }
       }
       busy.phase = 2; render();
-      const result = online ? await generateOnline(doc, file.name, settings, settings.language, onStep)
-        : mode === 'plan' ? await generatePlan(doc, file.name, settings, settings.language, onStep)
+      const result = mode === 'plan' ? await generatePlan(doc, file.name, settings, settings.language, onStep)
         : mode === 'local' ? await generateLocal(doc, settings, settings.language, onStep)
         : generateWithoutAI(doc, file.name);
       busy.phase = 3; render();
-      const saved = { ...result, id: `d${Date.now()}`, fileName: file.name, created: Date.now(), confidential: !online && mode !== 'plan', progress: {} };
+      const saved = { ...result, id: `d${Date.now()}`, fileName: file.name, created: Date.now(), confidential: mode !== 'plan', progress: {} };
       await saveSource({ id: saved.id, file, pdf, pageTexts: splitPages(doc.text) });
       await saveDoc(saved);
       last = saved;
@@ -329,6 +330,55 @@ async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
   refreshJob();
   if (last && !failures.length) toast('Your cards are ready! 🎉');
   render();
+}
+
+/* ---------- ChatGPT: send the question from your app, paste the answer back ---------- */
+async function prepareChatgpt() {
+  const [file] = chosen;
+  if (chosen.length > 1) toast('ChatGPT takes one document at a time: starting with the first.');
+  if (file.name.toLowerCase().endsWith('.ppt')) return toast('Save this old .ppt as .pptx or PDF first.');
+  let text = '';
+  try { text = (await readDocument(file, false, () => {})).text; }
+  catch (e) { if (!/no readable text/i.test(e.message)) return toast(e.message); }
+  const pending = { name: file.name, file, pageTexts: splitPages(text), ...chatgptPrompt(file.name, text, settings.language) };
+  await store('meta', 'readwrite', s => s.put(pending, 'chatgpt'));   // kept while you are away in the ChatGPT app
+  chosen = []; render();
+}
+const forgetChatgpt = () => store('meta', 'readwrite', s => s.delete('chatgpt'));
+
+async function copyPrompt(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+
+function chatgptPanel(p) {
+  const share = { text: p.prompt };
+  if (p.attach && navigator.canShare?.({ files: [p.file] })) share.files = [p.file];
+  const question = h('textarea', { rows: 4, readOnly: true, value: p.prompt, 'aria-label': 'Question for ChatGPT' });
+  const answer = h('textarea', { rows: 6, placeholder: 'Paste ChatGPT’s whole answer here', 'aria-label': 'Answer from ChatGPT' });
+  const failed = h('p', { className: 'why', hidden: true });
+  const copy = async () => { const ok = await copyPrompt(p.prompt); if (!ok) question.select(); toast(ok ? 'Question copied.' : 'Copy the selected text yourself.'); };
+  return h('section', { className: 'panel chatgpt' },
+    badge('chatgpt'), h('h2', {}, p.name),
+    h('h3', { className: 'step' }, h('i', {}, '1'), 'Send the question to ChatGPT'),
+    p.attach && h('p', {}, h('b', {}, 'Attach your file in ChatGPT too'), ' (this document is too long, or has no readable text).'),
+    h('div', { className: 'row' },
+      navigator.share && h('button', { className: 'btn', onclick: async () => { await copyPrompt(p.prompt); try { await navigator.share(share); } catch (e) { if (e.name !== 'AbortError') toast('Sharing failed. Use “Copy and open ChatGPT”.'); } } }, '📤 Share to the ChatGPT app'),
+      h('button', { className: 'btn ghost', onclick: () => { copy(); window.open('https://chatgpt.com/', '_blank', 'noopener'); } }, '📋 Copy and open ChatGPT')),
+    h('p', { className: 'muted' }, 'In ChatGPT: paste if the box is empty (long press, then Paste), and send.'),
+    h('details', {}, h('summary', {}, 'See the question'), question, h('button', { className: 'link', onclick: copy }, 'Copy it again')),
+    h('h3', { className: 'step' }, h('i', {}, '2'), 'Copy its answer and paste it here'),
+    answer, failed,
+    h('div', { className: 'row' },
+      h('button', { className: 'btn', onclick: async () => {
+        let result;
+        try { result = readChatgptAnswer(answer.value); }
+        catch (e) { failed.textContent = e.message; failed.hidden = false; return; }
+        const saved = { ...result, id: `d${Date.now()}`, fileName: p.name, created: Date.now(), confidential: false, progress: {} };
+        await saveSource({ id: saved.id, file: p.file, pdf: p.name.toLowerCase().endsWith('.pdf') ? p.file : null, pageTexts: p.pageTexts });
+        await saveDoc(saved); await forgetChatgpt();
+        toast('Your cards are ready! 🎉'); go('doc', { id: saved.id, tab: 'summary' });
+      } }, '✨ Make my cards'),
+      h('button', { className: 'btn ghost', onclick: async () => { await forgetChatgpt(); render(); } }, 'Cancel')));
 }
 
 /* ---------- categories: the folder a document came from, or your own choice ---------- */
@@ -382,7 +432,7 @@ function shelves(list, tiles) {
     return { name, ids, el: h('section', {}, title, h('div', { className: 'shelf' }, ids.map(i => tiles[i]))) };
   });
   const chips = ['', ...names].map(name => h('button', { className: 'chip', onclick: () => { shownCategory = name; apply(); } },
-    name ? ` (${list.filter(d => categoryOf(d) === name).length})` : `All (${list.length})`));
+    name ? `${name} (${list.filter(d => categoryOf(d) === name).length})` : `All (${list.length})`));
   function apply() {
     chips.forEach((c, i) => c.classList.toggle('on', ['', ...names][i] === shownCategory));
     for (const g of groups) {
@@ -578,10 +628,9 @@ async function settingsView() {
   const input = (key, type) => h('input', { type, value: settings[key], autocomplete: 'off', onchange: e => { settings[key] = e.target.value.trim(); saveSettings(); toast('Saved'); } });
   return [
     h('h1', {}, 'Settings'),
-    h('section', { className: 'panel' }, h('h2', {}, '🌍 Claude online (public documents)'),
-      field('Claude API key', input('apiKey', 'password'), 'Create it at platform.claude.com. It is billed per use and stays in this browser.'),
-      field('Model', select('model', [['claude-opus-5-6', 'Opus 5.6 — best quality'], ['claude-sonnet-5-6', 'Sonnet 5.6 — about half the price'], ['claude-haiku-5-5', 'Haiku 5.5 — cheapest']])),
-      field('Research references on the web', h('input', { type: 'checkbox', checked: settings.research, onchange: e => { settings.research = e.target.checked; saveSettings(); } }), 'Adds web search fees.')),
+    h('section', { className: 'panel' }, h('h2', {}, '✨ Claude, your plan (on your laptop)'),
+      field('Model', select('model', [['claude-opus-5-6', 'Opus 5.6 — best quality'], ['claude-sonnet-5-6', 'Sonnet 5.6 — lighter on your limit'], ['claude-haiku-5-5', 'Haiku 5.5 — lightest on your limit']])),
+      field('Research references on the web', h('input', { type: 'checkbox', checked: settings.research, onchange: e => { settings.research = e.target.checked; saveSettings(); } }), 'Uses more of your plan limit.')),
     h('section', { className: 'panel' }, h('h2', {}, '🔒 AI on this PC (confidential documents)'),
       h('p', {}, local ? `✅ Ollama is running (${local.length} model(s) installed).` : '❌ Ollama is not reachable. Start Ollama from the Windows Start menu, then reload this page.'),
       field('Model', local?.length ? select('localModel', local.map(m => [m, m])) : input('localModel', 'text'))),

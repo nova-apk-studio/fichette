@@ -138,7 +138,7 @@ async function readDocument(file, online, onStep) {
     // Sending the PDF itself lets the online AI see diagrams and scanned pages.
     const whole = online && file.size <= 20e6 && d.pages <= 600;
     if (!whole && d.text.replace(/--- Page \d+ ---/g, '').trim().length < 40) {
-      throw new Error('This PDF has no readable text (scanned images). Only “Claude online” can read it, and it must be under 20 MB.');
+      throw new Error('This PDF has no readable text (scanned images). Use ChatGPT and attach the file there.');
     }
     return { ...d, pdfBase64: whole ? await fileToBase64(file) : null };
   }
