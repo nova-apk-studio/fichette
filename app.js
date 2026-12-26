@@ -563,64 +563,103 @@ function fichesTab(d, source) {
   return [jump, h('div', { className: 'fiches' }, cards)];
 }
 
+const shuffled = list => {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+};
+const inDays = n => n === 0 ? 'again now' : n === 1 ? 'tomorrow' : `in ${n} days`;
+
 function cardsTab(d) {
-  const queue = d.flashcards.map((_, i) => i).filter(i => isDue(d, i));
   const area = h('div', { className: 'study' });
-  let done = 0;
-  const total = queue.length;
+  let queue, total, done, practice;
+  const start = all => {
+    practice = all;
+    queue = shuffled(d.flashcards.map((_, i) => i).filter(i => all || isDue(d, i)));
+    total = queue.length; done = 0;
+    next();
+  };
   const next = () => {
     if (!queue.length) {
       area.replaceChildren(h('div', { className: 'panel center' }, h('div', { className: 'owl' }, '🏆'),
         h('h2', {}, total ? 'Session complete!' : 'Nothing to review right now'),
-        h('p', {}, 'Cards come back when it is time to remember them.')));
+        h('p', {}, 'Cards come back when it is time to remember them.'),
+        d.flashcards.length > 0 && h('button', { className: 'btn', onclick: () => start(true) }, `🔀 Practise all ${d.flashcards.length} anyway`)));
       return;
     }
-    const i = queue[0], c = d.flashcards[i];
+    const i = queue[0], c = d.flashcards[i], box = d.progress[i]?.box || 0;
+    const wait = [0, INTERVALS[Math.max(1, box)], INTERVALS[Math.min(INTERVALS.length - 1, box + 1)]];
     const answer = h('div', { hidden: true }, h('hr'), h('p', { className: 'answer' }, c.answer),
       h('div', { className: 'row' }, [['😵 Forgot', 'red'], ['🤔 Hard', 'amber'], ['😎 Got it', 'green']].map(([label, color], level) =>
         h('button', { className: `btn ${color}`, onclick: () => {
-          grade(d, i, level); queue.shift();
-          if (level === 0) queue.push(i); else done++;
+          // Practising ahead of time never pushes a card further away, but forgetting it still counts.
+          if (!practice || level === 0 || isDue(d, i)) grade(d, i, level);
+          queue.shift();
+          if (level === 0) queue.splice(Math.min(queue.length, 3 + Math.floor(Math.random() * 3)), 0, i); // back after a few others
+          else done++;
           next();
-        } }, label))));
+        } }, label, !practice && h('small', { className: 'when' }, inDays(wait[level]))))));
     const show = h('button', { className: 'btn', onclick: () => { answer.hidden = false; show.hidden = true; } }, 'Show answer');
     area.replaceChildren(h('progress', { value: done, max: total }),
-      h('div', { className: 'card' }, h('small', {}, c.topic), h('p', { className: 'question' }, c.question), show, answer));
+      h('div', { className: 'card' }, h('small', {}, `${c.topic} · ${queue.length} left`), h('p', { className: 'question' }, c.question), show, answer));
   };
-  next();
+  start(false);
   return [area, h('div', { className: 'row' },
     h('button', { className: 'btn ghost', onclick: () => download(`${safeName(d.title)} - Anki.txt`, ankiText(d)) }, '⬇️ Export for Anki'))];
 }
 
-function quizTab(d) {
-  if (!d.quiz.length) return h('p', { className: 'panel' }, 'No quiz for this document: without AI, a quiz needs at least 4 written definitions. Flashcards still work, or import it again with an AI mode.');
-  const area = h('div', { className: 'study' });
-  let i = 0, score = 0;
-  const next = () => {
-    if (i >= d.quiz.length) {
-      area.replaceChildren(h('div', { className: 'panel center' }, h('div', { className: 'owl' }, score / d.quiz.length >= 0.7 ? '🎉' : '💪'),
-        h('h2', {}, `${score} / ${d.quiz.length}`),
-        h('button', { className: 'btn', onclick: () => { i = 0; score = 0; next(); } }, 'Play again')));
-      return;
-    }
-    const q = d.quiz[i];
-    const why = h('p', { className: 'why', hidden: true });
-    const forward = h('button', { className: 'btn', hidden: true, onclick: () => { i++; next(); } }, 'Next →');
-    const buttons = q.choices.map((choice, j) => h('button', { className: 'choice', onclick: () => {
-      buttons.forEach(b => b.disabled = true);
-      const ok = j === q.correct_index;
-      if (ok) score++; else buttons[j].classList.add('wrong');
-      buttons[q.correct_index]?.classList.add('right');
-      why.textContent = `${ok ? '✅ Correct! ' : '❌ Not quite. '}${q.why}`;
-      why.hidden = forward.hidden = false;
-    } }, h('i', {}, 'ABCDEF'[j]), choice));
-    area.replaceChildren(h('progress', { value: i, max: d.quiz.length }),
-      h('div', { className: 'card' }, h('small', {}, `Question ${i + 1} of ${d.quiz.length}`), h('p', { className: 'question' }, q.question), buttons, why, forward));
-  };
-  next();
-  return area;
+/* Without written questions, build them from the flashcards: the right answer among other cards' answers. */
+function quizQuestions(d) {
+  if (d.quiz.length) return d.quiz;
+  const answers = [...new Set(d.flashcards.map(c => c.answer))];
+  if (answers.length < 4) return [];
+  return d.flashcards.map(c => ({ question: c.question, why: '', correct_index: 0,
+    choices: [c.answer, ...shuffle(answers.filter(a => a !== c.answer)).slice(0, 3)] }));
 }
 
+const ROUND = 10;
+function quizTab(d) {
+  const questions = quizQuestions(d);
+  if (!questions.length) return h('p', { className: 'panel' }, 'Not enough questions in this document for a quiz. Flashcards still work, or import it again with an AI mode.');
+  const area = h('div', { className: 'study' });
+  d.quizStats ||= {};
+  let round, i, score, mistakes;
+  // Missed questions come first, then the ones seen least; ties are random.
+  const pick = () => shuffled(questions.map((_, n) => n))
+    .sort((a, b) => (d.quizStats[b]?.missed || 0) - (d.quizStats[a]?.missed || 0) || (d.quizStats[a]?.seen || 0) - (d.quizStats[b]?.seen || 0))
+    .slice(0, ROUND);
+  const start = list => { round = shuffled(list); i = 0; score = 0; mistakes = []; next(); };
+  const next = () => {
+    if (i >= round.length) {
+      area.replaceChildren(h('div', { className: 'panel center' }, h('div', { className: 'owl' }, score / round.length >= 0.7 ? '🎉' : '💪'),
+        h('h2', {}, `${score} / ${round.length}`),
+        h('div', { className: 'row' },
+          h('button', { className: 'btn', onclick: () => start(pick()) }, '🔀 New round'),
+          mistakes.length > 0 && h('button', { className: 'btn ghost', onclick: () => start(mistakes) }, `🎯 Retry my ${mistakes.length} mistake${mistakes.length > 1 ? 's' : ''}`))),
+        mistakes.map(n => h('div', { className: 'card' }, h('p', { className: 'question' }, questions[n].question),
+          h('p', {}, '✅ ', questions[n].choices[questions[n].correct_index]), h('p', { className: 'muted' }, questions[n].why))));
+      return;
+    }
+    const n = round[i], q = questions[n];
+    const why = h('p', { className: 'why', hidden: true });
+    const forward = h('button', { className: 'btn', hidden: true, onclick: () => { i++; next(); } }, 'Next →');
+    const order = shuffled(q.choices.map((_, j) => j));
+    const buttons = order.map((j, at) => h('button', { className: 'choice', onclick: () => {
+      buttons.forEach(b => b.disabled = true);
+      const ok = j === q.correct_index;
+      if (ok) score++; else { buttons[at].classList.add('wrong'); mistakes.push(n); }
+      buttons[order.indexOf(q.correct_index)]?.classList.add('right');
+      why.textContent = `${ok ? '✅ Correct! ' : '❌ Not quite. '}${q.why}`;
+      why.hidden = forward.hidden = false;
+      d.quizStats[n] = { seen: (d.quizStats[n]?.seen || 0) + 1, missed: ok ? 0 : 1 };
+      saveDoc(d);
+    } }, h('i', {}, 'ABCDEF'[at]), q.choices[j]));
+    area.replaceChildren(h('progress', { value: i, max: round.length }),
+      h('div', { className: 'card' }, h('small', {}, `Question ${i + 1} of ${round.length}`), h('p', { className: 'question' }, q.question), buttons, why, forward));
+  };
+  start(pick());
+  return area;
+}
 async function settingsView() {
   let local = null;
   try { local = await localModels(); } catch { /* not running */ }
