@@ -97,8 +97,8 @@ main { max-width: 1120px; margin: 0 auto; padding: 26px 20px 90px; }
 .chip { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 3px 12px; font-size: 13.5px; font-weight: 600; }
 .chip:hover { border-color: var(--violet); background: var(--violet-soft); }
 .chip.on { background: var(--violet); border-color: var(--violet); color: #fff; }
-.fiches { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 22px; align-items: start; }
-.fiche { display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 22px; overflow: hidden; box-shadow: var(--shadow); scroll-margin-top: 80px; }
+.fiches { columns: 420px; column-gap: 16px; } /* cards pack under each other, with no gaps */
+.fiche { display: flex; flex-direction: column; break-inside: avoid; margin-bottom: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 22px; overflow: hidden; box-shadow: var(--shadow); scroll-margin-top: 80px; }
 .fiche > header { display: flex; gap: 14px; align-items: center; padding: 18px 22px 14px; border-top: 7px solid var(--c); background: linear-gradient(color-mix(in srgb, var(--c) 11%, #fff), #fff); }
 .fiche header small { font-weight: 700; color: var(--c); }
 .fiche-emoji { flex: 0 0 auto; display: grid; place-items: center; width: 54px; height: 54px; font-size: 29px; background: #fff; border-radius: 16px; box-shadow: var(--shadow); }

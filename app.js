@@ -417,6 +417,7 @@ async function libraryView() {
     await importPanel(folder),
     h('h2', { className: 'section-title' }, 'My library'),
     shelves(list, tiles),
+    syncPanel(),
     backupButtons(),
   ];
 }
@@ -463,7 +464,7 @@ async function docView() {
         d.id !== 'demo' && h('p', {}, 'Category: ', h('b', {}, categoryOf(d)), ' ', h('button', { className: 'link', onclick: async () => {
           const name = prompt('Category for this document:', categoryOf(d));
           if (name === null) return;
-          d.category = name.trim(); await saveDoc(d); render();
+          d.category = name.trim(); d.categoryAt = Date.now(); await saveDoc(d); render();
         } }, 'change')))),
     d.id !== 'demo' && !source && attachNotice(d),
     h('div', { className: 'tabs' }, tab('summary', '📝', 'Summary'), tab('map', '🗺️', 'Mind map'), tab('fiches', '🃏', 'Cards'), tab('cards', '🔁', 'Flashcards'), tab('quiz', '🎮', 'Quiz')),
@@ -508,6 +509,7 @@ function summaryTab(d, source) {
       } }, '📂 Save folder again'),
       d.id !== 'demo' && h('button', { className: 'btn ghost', onclick: async () => {
         if (!confirm(`Remove “${d.title}” from the app? The folder on your disk is kept.`)) return;
+        await setMeta('removed', [...await getMeta('removed', []), d.id]);   // so sync does not bring it back
         await store('files', 'readwrite', s => s.delete(d.id));
         await store('docs', 'readwrite', s => s.delete(d.id)); go('library');
       } }, '🗑️ Remove from app')));

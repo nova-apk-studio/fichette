@@ -33,22 +33,119 @@ async function makeBackup(save, onStep = () => {}) {
   return { documents: docs.length, files: count };
 }
 
-async function restoreBackup(files) {
+/* The most recent review of each flashcard wins, whichever device it happened on. */
+const reviewedAt = p => p ? p.due - INTERVALS[p.box] * DAY : -Infinity;
+function mergeInto(doc, other) {
+  let changed = false;
+  for (const [i, p] of Object.entries(other.progress || {})) {
+    if (reviewedAt(p) > reviewedAt(doc.progress[i])) { doc.progress[i] = p; changed = true; }
+  }
+  if (other.category !== undefined && (other.categoryAt || 0) > (doc.categoryAt || 0)) {
+    doc.category = other.category; doc.categoryAt = other.categoryAt; changed = true;
+  }
+  return changed;
+}
+const getMeta = async (key, fallback) => (await store('meta', 'readonly', s => s.get(key))) ?? fallback;
+const setMeta = (key, value) => store('meta', 'readwrite', s => s.put(value, key));
+
+/* Reads backup or sync files. Documents already here are never overwritten, only their progress is merged. */
+async function restoreBackup(files, { keepRemoved = false } = {}) {
   let added = 0;
+  const removed = new Set(keepRemoved ? await getMeta('removed', []) : []);
+  const synced = new Set(await getMeta('synced', []));
+  const datas = [];
   for (const file of files) {
     const data = JSON.parse(await file.text());
     if (data.app !== 'fichette') throw new Error(`${file.name} is not a Fichette backup.`);
-    for (const { doc, pageTexts, images } of data.entries) {
-      // Keep the full original if this device already has it.
-      const have = await getSource(doc.id);
-      if (pageTexts && !have?.file && !have?.pdf) await saveSource({ id: doc.id, pageTexts, images });
-      await saveDoc(doc);
-      added++;
+    datas.push(data);
+  }
+  // Documents first, then progress, so progress finds its document.
+  for (const { doc, pageTexts, images } of datas.flatMap(d => d.entries || [])) {
+    synced.add(doc.id);
+    if (removed.has(doc.id)) continue;
+    const have = await getDoc(doc.id);
+    const source = await getSource(doc.id);
+    if (pageTexts && !source?.file && !source?.pdf) await saveSource({ id: doc.id, pageTexts, images });
+    if (!have) { await saveDoc(doc); added++; }
+    else if (mergeInto(have, doc)) await saveDoc(have);
+  }
+  for (const data of datas) {
+    for (const [id, other] of Object.entries(data.progress || {})) {
+      const have = await getDoc(id);
+      if (have && mergeInto(have, other)) await saveDoc(have);
     }
   }
+  await setMeta('synced', [...synced]);
   return added;
 }
 
+/* ---------- sync through a shared folder, such as one on a home NAS ---------- */
+const onPhone = () => /Android|iPhone|iPad/.test(navigator.userAgent);
+function deviceId() {
+  let id = localStorage.getItem('fichette-device');
+  if (!id) localStorage.setItem('fichette-device', id = `${onPhone() ? 'phone' : 'computer'}-${Math.random().toString(36).slice(2, 7)}`);
+  return id;
+}
+const progressOf = docs => Object.fromEntries(docs.map(d => [d.id, { progress: d.progress, category: d.category, categoryAt: d.categoryAt }]));
+
+let syncing = false;
+async function syncFolder(change) {
+  if (syncing) return toast('Sync is already running.');
+  let dir = change ? null : await getMeta('syncDir');
+  try {
+    if (!dir) { dir = await showDirectoryPicker({ mode: 'readwrite', id: 'fichette-sync' }); await setMeta('syncDir', dir); }
+    if (await dir.requestPermission({ mode: 'readwrite' }) !== 'granted') return toast('The folder was not opened.');
+    syncing = true;
+    toast('Syncing… keep Fichette open.');
+    const names = [];
+    for await (const [name, handle] of dir.entries()) if (handle.kind === 'file' && /^fichette-.*\.json$/.test(name)) names.push(name);
+    const mine = new Set((await allDocs()).map(d => d.id));
+    const removed = new Set(await getMeta('removed', []));
+    const incoming = [];
+    for (const name of names) {
+      const id = name.match(/^fichette-doc-(.+)\.json$/)?.[1];
+      if (id && (mine.has(id) || removed.has(id))) continue; // already here: no need to read it again
+      incoming.push(await (await dir.getFileHandle(name)).getFile());
+    }
+    const added = await restoreBackup(incoming, { keepRemoved: true });
+    const docs = await allDocs();
+    let sent = 0;
+    const missing = docs.filter(d => !names.includes(`fichette-doc-${d.id}.json`));
+    for (const doc of missing) {
+      toast(`Sync: sending document ${sent + 1} of ${missing.length}…`);
+      await writeFile(dir, `fichette-doc-${doc.id}.json`, JSON.stringify({ app: 'fichette', entries: [await backupEntry(doc)] }));
+      sent++;
+    }
+    await writeFile(dir, `fichette-progress-${deviceId()}.json`, JSON.stringify({ app: 'fichette', entries: [], progress: progressOf(docs) }));
+    toast(`Synced: ${added} received, ${sent} sent.`);
+    render();
+  } catch (e) {
+    if (e.name !== 'AbortError') { console.error(e); toast(`Sync stopped: ${e.message}`); }
+  } finally { syncing = false; }
+}
+
+/* A phone cannot open a NAS folder from a web page: it saves one file to copy there. */
+async function sendFromPhone() {
+  toast('Preparing the file…');
+  const docs = await allDocs(), synced = new Set(await getMeta('synced', []));
+  const entries = [];
+  for (const doc of docs.filter(d => !synced.has(d.id))) entries.push(await backupEntry(doc)); // made on this phone
+  download(`fichette-progress-${deviceId()}.json`, JSON.stringify({ app: 'fichette', entries, progress: progressOf(docs) }));
+}
+
+function syncPanel() {
+  const pick = h('input', { type: 'file', accept: '.json', multiple: true, hidden: true, onchange: async () => {
+    try { toast(`${await restoreBackup([...pick.files])} new documents received.`); render(); }
+    catch (e) { toast(e.message); }
+  } });
+  const phone = onPhone() || !window.showDirectoryPicker;
+  return h('section', { className: 'panel' }, h('h2', {}, '🔄 Sync with your NAS'),
+    phone
+      ? [h('div', { className: 'row' }, h('label', { className: 'btn' }, '📥 Get from NAS', pick), h('button', { className: 'btn ghost', onclick: sendFromPhone }, '📤 Send to NAS')),
+         h('p', { className: 'muted' }, 'Get: select all the files in your sync folder. Send: save the file, then copy it into that folder.')]
+      : [h('div', { className: 'row' }, h('button', { className: 'btn', onclick: () => syncFolder() }, '🔄 Sync now'), h('button', { className: 'link', onclick: () => syncFolder(true) }, 'change folder')),
+         h('p', { className: 'muted' }, 'The first time, choose your sync folder on the NAS. The first sync can take several minutes.')]);
+}
 function backupButtons() {
   const input = h('input', { type: 'file', accept: '.json', multiple: true, hidden: true, onchange: async () => {
     try { toast(`${await restoreBackup([...input.files])} documents restored.`); render(); }

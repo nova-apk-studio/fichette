@@ -22,3 +22,6 @@ On your own laptop, with the helper running (`Start Fichette.cmd`, or installed 
 
 ## ChatGPT
 The app prepares the question; you send it from your own ChatGPT app and paste the answer back. No key and nothing to configure. For public documents.
+
+## Sync
+On a computer, **Sync now** merges your library with a shared folder (for example on a home NAS). On a phone, get the files from that folder, and send your progress back as one file.
