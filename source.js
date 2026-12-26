@@ -11,7 +11,7 @@ async function slidesToPdf(file, signal) {
 
 const splitPages = text => text.split(/^--- (?:Slide|Page) \d+ ---$/m).slice(1).map(t => t.trim());
 const isPdfName = name => /\.pdf$/i.test(name);
-const unitOf = name => isPdfName(name) ? 'Page' : 'Slide';
+const unitOf = name => /\.pptx?$/i.test(name) ? 'Slide' : 'Page';
 
 /* When a fiche has no page numbers, find the pages sharing the most words with it. */
 function guessPages(fiche, pageTexts) {

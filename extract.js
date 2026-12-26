@@ -123,6 +123,25 @@ function fileToBase64(file) {
   });
 }
 
+/* Word and text files have no pages: cut them into page-sized pieces so cards can point to a place. */
+function asPages(text) {
+  const parts = [];
+  let cur = '';
+  for (const line of text.split('\n')) {
+    if (cur && cur.length + line.length > 3000) { parts.push(cur); cur = ''; }
+    cur += line + '\n';
+  }
+  if (cur.trim()) parts.push(cur);
+  return { text: parts.map((p, i) => `--- Page ${i + 1} ---\n${p}`).join('\n'), pages: parts.length };
+}
+
+async function readDocx(file) {
+  const xml = new DOMParser().parseFromString(await (await openZip(file)).text('word/document.xml'), 'application/xml');
+  return [...xml.getElementsByTagName('w:p')]
+    .map(p => [...p.getElementsByTagName('w:t')].map(t => t.textContent).join(''))
+    .filter(s => s.trim()).join('\n');
+}
+
 /* Returns { text, pages, pdfBase64?, images? }. `online` adds what only the online AI uses. */
 async function readDocument(file, online, onStep) {
   const ext = file.name.split('.').pop().toLowerCase();
@@ -142,5 +161,10 @@ async function readDocument(file, online, onStep) {
     }
     return { ...d, pdfBase64: whole ? await fileToBase64(file) : null };
   }
-  throw new Error('Please import a .pdf or .pptx file.');
+  if (['docx', 'txt', 'md'].includes(ext)) {
+    const d = asPages(ext === 'docx' ? await readDocx(file) : await file.text());
+    if (!d.pages) throw new Error('No readable text in this file.');
+    return d;
+  }
+  throw new Error('Please import a PDF, PowerPoint, Word (.docx) or text file.');
 }

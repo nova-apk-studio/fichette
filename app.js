@@ -255,11 +255,12 @@ async function readiness() {
 
 async function importPanel(folder) {
   if (busy) return workingPanel();
+  if (folderJob) return folderPanel(folderJob);
   const pending = await store('meta', 'readonly', s => s.get('chatgpt'));
   if (pending) return chatgptPanel(pending);
-  const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt', multiple: true, hidden: true, onchange: () => { chosen = [...input.files]; render(); } });
+  const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt,.docx,.txt,.md', multiple: true, hidden: true, onchange: () => { chosen = [...input.files]; render(); } });
   const drop = h('label', { className: chosen.length ? 'drop small' : 'drop' }, input, h('span', { className: 'drop-icon' }, '📥'),
-    h('span', {}, h('b', {}, chosen.length ? chosen.map(f => f.name).join(', ') : 'Drop a PDF or PowerPoint here'),
+    h('span', {}, h('b', {}, chosen.length ? chosen.map(f => f.name).join(', ') : 'Drop a PDF, PowerPoint, Word or text file here'),
       h('small', {}, chosen.length ? 'Click to choose different files' : 'or click to browse')));
   drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
@@ -280,21 +281,27 @@ async function importPanel(folder) {
 
   return h('section', { className: 'panel' },
     h('h3', { className: 'step' }, h('i', {}, '1'), 'Choose your document'), drop,
+    h('p', { className: 'folder' }, h('label', { className: 'btn ghost' }, '📁 Import a whole folder', h('input', { type: 'file', webkitdirectory: true, multiple: true, hidden: true, onchange: e => scanFolder(e.target.files) }))),
     h('h3', { className: 'step' }, h('i', {}, '2'), 'Choose how to make the cards'), h('div', { className: 'modes' }, cards),
     h('p', { className: 'folder' }, folder ? `📂 Folders are saved in “${folder.name}” ` : '📂 Also save each document as a folder on your PC: ',
       h('button', { className: 'link', onclick: chooseFolder }, folder ? 'change' : 'choose where')));
 }
 
-async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
+function importFiles(mode) { // 'none', 'local' or 'plan'
+  const files = chosen; chosen = [];
+  return runQueue(files.map(file => ({ file, name: file.name, mode })));
+}
+
+async function runQueue(queue) {
   if (busy) return;
   // Ask for folder access now, while this click still counts as your permission.
   try { await (await libraryFolder())?.requestPermission({ mode: 'readwrite' }); } catch { /* asked again on export */ }
   navigator.storage?.persist?.();
-  const files = chosen; chosen = []; failures = [];
+  failures = [];
   let last = null;
-  for (const file of files) {
+  for (const [at, { file, name, mode }] of queue.entries()) {
     jobAbort = new AbortController();
-    busy = { name: file.name, mode, step: 'Opening the file', phase: 0, started: Date.now() };
+    busy = { name: queue.length > 1 ? `${at + 1} of ${queue.length} · ${file.name}` : file.name, mode, step: 'Opening the file', phase: 0, started: Date.now() };
     refreshJob(); render();
     const onStep = s => { jobAbort.signal.throwIfAborted(); busy.step = s; refreshJob(); };
     try {
@@ -305,7 +312,7 @@ async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
       const readable = ext === 'ppt' ? new File([pdf], file.name.replace(/\.ppt$/i, '.pdf')) : file;
       const doc = await readDocument(readable, false, onStep);
       busy.phase = 1; render();
-      if (!pdf) {
+      if (!pdf && ext.startsWith('ppt')) {
         onStep('PowerPoint is preparing the slide pictures');
         try { pdf = await slidesToPdf(file, jobAbort.signal); }
         catch (e) { jobAbort.signal.throwIfAborted(); console.warn(e); }
@@ -315,7 +322,7 @@ async function importFiles(mode) { // 'none', 'local', 'plan' or 'online'
         : mode === 'local' ? await generateLocal(doc, settings, settings.language, onStep)
         : generateWithoutAI(doc, file.name);
       busy.phase = 3; render();
-      const saved = { ...result, id: `d${Date.now()}`, fileName: file.name, created: Date.now(), confidential: mode !== 'plan', progress: {} };
+      const saved = { ...result, id: `d${Date.now()}`, fileName: name, created: Date.now(), confidential: mode !== 'plan', progress: {} };
       await saveSource({ id: saved.id, file, pdf, pageTexts: splitPages(doc.text) });
       await saveDoc(saved);
       last = saved;
@@ -379,6 +386,78 @@ function chatgptPanel(p) {
         toast('Your cards are ready! 🎉'); go('doc', { id: saved.id, tab: 'summary' });
       } }, '✨ Make my cards'),
       h('button', { className: 'btn ghost', onclick: async () => { await forgetChatgpt(); render(); } }, 'Cancel')));
+}
+
+/* ---------- a whole folder: sorted on this PC, confidential unless you say otherwise ---------- */
+const READABLE = ['pdf', 'pptx', 'ppt', 'docx', 'txt', 'md'];
+const MARKERS = [
+  [/confidenti(al|el)/i, 'says confidential'],
+  [/proprietary|propri[ée]t[ée] (de|exclusive|industrielle|intellectuelle)/i, 'says it is company property'],
+  [/diffusion (restreinte|limit[ée]e)|usage interne|internal use|restricted|do not (copy|distribute)/i, 'restricted circulation'],
+  [/ne (peu(t|vent)|doi(t|vent))[^.]{0,60}(communiqu|reproduit|copi[ée]|divulgu)/i, 'forbids sharing'],
+  [/\b(ITAR|export control|NDA)\b/i, 'export or secrecy clause'],
+  [/safran|snecma|turbomeca|\bLEAP[- ]?1|\bCFM ?56/i, 'company or engine names'],
+];
+let folderJob = null;
+
+async function scanFolder(list) {
+  const all = [...list].filter(f => !f.name.startsWith('~$'));
+  const files = all.filter(f => READABLE.includes(f.name.split('.').pop().toLowerCase()));
+  if (!files.length) return toast('No PDF, PowerPoint, Word or text file in this folder.');
+  const have = new Set((await allDocs()).map(d => d.fileName));
+  const job = folderJob = { ignored: all.length - files.length, rows: [], status: '', own: 'none', shared: 'plan' };
+  render();
+  for (const [i, file] of files.entries()) {
+    if (folderJob !== job) return; // cancelled
+    job.status = `Checking ${i + 1} of ${files.length} on this PC…`;
+    const line = document.getElementById('scan');
+    if (line) line.textContent = job.status;
+    const name = (file.webkitRelativePath || file.name).split('/').slice(file.webkitRelativePath ? 1 : 0).join('/');
+    let text = '', unread = false;
+    if (file.name.toLowerCase().endsWith('.ppt')) unread = true;
+    else try { text = (await readDocument(file, false, () => {})).text; } catch { unread = true; }
+    const reasons = MARKERS.filter(([re]) => re.test(`${name}\n${text}`)).map(([, why]) => why);
+    job.rows.push({ file, name, reasons, unread, public: false, done: have.has(name), include: !have.has(name) });
+  }
+  job.status = '';
+  render();
+}
+
+function folderPanel(job) {
+  const cancel = h('button', { className: 'btn ghost', onclick: () => { folderJob = null; render(); } }, 'Cancel');
+  if (job.status) return h('section', { className: 'panel' }, h('h2', {}, '📁 Looking through your folder'), h('p', { id: 'scan' }, job.status), cancel);
+  const summary = h('p', {});
+  const count = () => {
+    const picked = job.rows.filter(r => r.include);
+    summary.textContent = `${picked.length} to import: ${picked.filter(r => !r.public).length} stay on this PC, ${picked.filter(r => r.public).length} marked public.`;
+  };
+  const engine = (key, label, options) => h('label', { className: 'field' }, h('b', {}, label),
+    h('select', { onchange: e => job[key] = e.target.value }, options.map(([value, text]) => h('option', { value, selected: job[key] === value }, text))));
+  const rows = job.rows.map(r => h('div', { className: 'file-row' },
+    h('label', {}, h('input', { type: 'checkbox', checked: r.include, onchange: e => { r.include = e.target.checked; count(); } }), h('b', {}, r.name)),
+    h('small', { className: r.reasons.length ? 'flag' : 'muted' }, [r.done && 'already in your library', r.unread && 'could not be checked', r.reasons.join(', ') || (!r.unread && 'no warning sign found')].filter(Boolean).join(' · ')),
+    h('label', { className: 'pub' }, h('input', { type: 'checkbox', checked: r.public, disabled: r.unread, onchange: e => { r.public = e.target.checked; count(); } }), 'public')));
+  count();
+  return h('section', { className: 'panel' },
+    h('h2', {}, '📁 Check before importing'),
+    h('p', {}, 'Every file is treated as confidential. Tick “public” only for documents you may send outside: a file without a warning sign can still be confidential.'),
+    job.ignored > 0 && h('p', { className: 'muted' }, `${job.ignored} other files (pictures, programs, old .doc…) are left out.`),
+    h('div', { className: 'file-list' }, rows),
+    engine('own', 'Confidential files (stay on this PC)', [['none', 'No AI: fast, your own text'], ['local', 'AI on this PC: better, several minutes or more per file']]),
+    engine('shared', 'Files you marked public', [['plan', 'Claude, your plan (sent to Anthropic)'], ['none', 'No AI'], ['local', 'AI on this PC']]),
+    summary,
+    h('p', { className: 'muted' }, 'Keep the app open. You can stop at any time: choose the same folder again and what is already done is skipped.'),
+    h('div', { className: 'row' }, h('button', { className: 'btn', onclick: async () => {
+      const queue = job.rows.filter(r => r.include).map(r => ({ file: r.file, name: r.name, mode: r.public ? job.shared : job.own, reasons: r.reasons }));
+      if (!queue.length) return toast('Nothing is ticked.');
+      const blocked = await readiness();
+      const stuck = queue.find(q => blocked[q.mode]);
+      if (stuck) return toast(`${MODES[stuck.mode].name}: ${blocked[stuck.mode]}.`);
+      const sent = queue.filter(q => q.mode === 'plan'), risky = sent.filter(q => q.reasons.length).length;
+      if (sent.length && !confirm(`${sent.length} document(s) will be sent to Anthropic.${risky ? `\n\nWARNING: ${risky} of them show signs of being confidential.` : ''}\n\nThis cannot be undone. Continue?`)) return;
+      folderJob = null;
+      runQueue(queue);
+    } }, '▶️ Start'), cancel));
 }
 
 /* ---------- categories: the folder a document came from, or your own choice ---------- */

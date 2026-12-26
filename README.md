@@ -25,3 +25,6 @@ The app prepares the question; you send it from your own ChatGPT app and paste t
 
 ## Sync
 On a computer, **Sync now** merges your library with a shared folder (for example on a home NAS). On a phone, get the files from that folder, and send your progress back as one file.
+
+## Import a folder
+Subfolders included (PDF, PowerPoint, Word, text). Every file is confidential until you tick it as public; the check for warning signs runs on your PC.
