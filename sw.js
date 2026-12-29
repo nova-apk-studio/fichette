@@ -1,5 +1,5 @@
 /* Keeps the app usable offline on your phone. It caches the app only, never your documents. */
-const CACHE = 'fichette-1';
+const CACHE = 'fichette-3';
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   const mine = url.origin === location.origin && !url.pathname.includes('/batch/') && !url.pathname.includes('/claude/');

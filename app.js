@@ -3,8 +3,9 @@
 
 const $view = document.getElementById('view');
 const settings = Object.assign(
-  { model: 'claude-opus-5-6', research: true, language: 'auto', localModel: 'gemma3:12b' },
+  { model: 'claude-opus-5-6', research: true, language: 'auto', localModel: 'qwen3.6:35b-a3b' },
   JSON.parse(localStorage.getItem('fichette-settings') || '{}'));
+if (settings.localModel === 'gemma3:12b') settings.localModel = 'qwen3.6:35b-a3b'; // the former default
 const saveSettings = () => localStorage.setItem('fichette-settings', JSON.stringify(settings));
 
 const MODES = {
@@ -607,7 +608,7 @@ async function docView() {
   if (!d) { go('library'); return []; }
   const source = d.id === 'demo' ? null : await getSource(d.id);
   const tab = (id, icon, label) => h('button', { className: route.tab === id ? 'tab on' : 'tab', onclick: () => go('doc', { id: d.id, tab: id }) }, h('span', {}, icon), label);
-  const body = { summary: summaryTab, map: mindmapView, fiches: fichesTab, cards: cardsTab, quiz: quizTab }[route.tab](d, source);
+  const body = { summary: summaryTab, map: mapTab, fiches: fichesTab, cards: cardsTab, quiz: quizTab }[route.tab](d, source);
   return [
     h('button', { className: 'link back', onclick: () => go('library') }, '← My library'),
     h('section', { className: 'title-block' },
