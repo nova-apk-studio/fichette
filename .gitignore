@@ -1,0 +1,16 @@
+# App code only: never publish documents or backups.
+*.pdf
+*.ppt
+*.pptx
+*.doc
+*.docx
+*.json
+
+nas-origin.txt
+
+# Yours only: never published.
+nas-folder.txt
+private.js
+nas/
+_before-update/
+!version.json

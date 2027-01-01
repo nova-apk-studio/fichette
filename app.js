@@ -56,7 +56,7 @@ async function store(name, mode, run) {
 }
 const allDocs = () => store('docs', 'readonly', s => s.getAll());
 const getDoc = async id => id === 'demo' ? DEMO : store('docs', 'readonly', s => s.get(id));
-const saveDoc = d => d.id === 'demo' ? null : store('docs', 'readwrite', s => s.put(d));
+const saveDoc = d => d.id === 'demo' ? null : store('docs', 'readwrite', s => s.put(d)).then(key => { queueAuto(); return key; });
 const getSource = id => store('files', 'readonly', s => s.get(id));
 const saveSource = src => store('files', 'readwrite', s => s.put(src));
 
@@ -198,9 +198,9 @@ function grade(d, i, level) { // 0 forgot, 1 hard, 2 got it
 let route = { page: 'library' };
 let busy = null; // { name, mode, step, phase, started }
 let chosen = [];
-let report = null; // what happened during the last import
+let failures = [];
 
-function go(page, extra = {}) { closeReader(); route = { page, ...extra }; render(); window.scrollTo(0, 0); }
+function go(page, extra = {}) { closeReader(); clearInterval(readTimer); route = { page, ...extra }; render(); window.scrollTo(0, 0); }
 document.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => go(b.dataset.go)));
 
 let renders = 0;
@@ -208,8 +208,14 @@ async function render() {
   const current = route, turn = ++renders;
   const nodes = current.page === 'settings' ? await settingsView()
     : current.page === 'doc' ? await docView()
+    : current.page === 'upload' ? await uploadView()
+    : current.page === 'elan' ? await elanView()
     : await libraryView();
-  if (turn === renders) $view.replaceChildren(...nodes.flat().filter(Boolean));
+  if (turn !== renders) return;
+  $view.className = current.page === 'library' || current.page === 'upload' || current.tab === 'fiches' || current.tab === 'maps' ? 'wide' : '';
+  $view.replaceChildren(...nodes.flat().filter(Boolean));
+  document.querySelectorAll('nav [data-go]').forEach(b => b.classList.toggle('on', b.dataset.go === current.page));
+  window.onPage?.(current);
 }
 
 /* ---------- import ---------- */
@@ -259,7 +265,7 @@ async function importPanel(folder) {
   if (folderJob) return folderPanel(folderJob);
   const pending = await store('meta', 'readonly', s => s.get('chatgpt'));
   if (pending) return chatgptPanel(pending);
-  const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt,.docx,.txt,.md', multiple: true, hidden: true, onchange: () => { chosen = [...input.files]; render(); } });
+  const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt,.docx,.txt,.md', multiple: true, hidden: true, onchange: () => chooseFiles([...input.files]) });
   const drop = h('label', { className: chosen.length ? 'drop small' : 'drop' }, input, h('span', { className: 'drop-icon' }, '📥'),
     h('span', {}, h('b', {}, chosen.length ? chosen.map(f => f.name).join(', ') : 'Drop a PDF, PowerPoint, Word or text file here'),
       h('small', {}, chosen.length ? 'Click to choose different files' : 'or click to browse')));
@@ -270,7 +276,12 @@ async function importPanel(folder) {
   const blocked = await readiness();
   const cards = Object.entries(MODES).filter(([, m]) => !m.hidden).map(([mode, m]) => h('button', {
     className: `mode ${mode}`,
-    onclick: () => {
+    onclick: async () => {
+      if (mode === 'local' && blocked[mode] === 'Ollama is not running' && canStartOllama()) {
+        if (!chosen.length) return toast('First choose a file above, then pick how to process it.');
+        if (await startOllama()) importFiles(mode);
+        return;
+      }
       if (blocked[mode] && mode === 'plan') return toast(`: ${blocked[mode]}.`);
       if (blocked[mode]) { toast(`${m.name}: ${blocked[mode]}. See Settings.`); return go('settings'); }
       if (!chosen.length) return toast('First choose a file above, then pick how to process it.');
@@ -278,127 +289,36 @@ async function importPanel(folder) {
     },
   },
     h('span', { className: 'mode-icon' }, m.icon), h('b', {}, m.name), h('span', {}, m.tag), h('small', {}, m.where),
-    h('em', { className: blocked[mode] ? 'state off' : 'state ok' }, blocked[mode] ? `⛔ ${blocked[mode]}` : '✓ Ready')));
+    h('em', { className: blocked[mode] ? 'state off' : 'state ok' }, mode === 'local' && blocked[mode] === 'Ollama is not running' && canStartOllama() ? '▶ Starts when you click' : blocked[mode] ? `⛔ ${blocked[mode]}` : '✓ Ready')));
 
   return h('section', { className: 'panel' },
     h('h3', { className: 'step' }, h('i', {}, '1'), 'Choose your document'), drop,
-    h('p', { className: 'folder' }, h('label', { className: 'btn ghost' }, '📁 Import a whole folder', h('input', { type: 'file', webkitdirectory: true, multiple: true, hidden: true, onchange: e => scanFolder(e.target.files) }))),
-    h('h3', { className: 'step' }, h('i', {}, '2'), 'Choose how to make the cards'), h('div', { className: 'modes' }, cards),
+    onNas && nasPicker('Or take it from your NAS', isDocument, file => chooseFiles([file])),
+    chosen.length === 1 && h('label', { className: 'toc-field' }, h('b', {}, 'Table of contents (optional, used by the AI on this PC)'),
+      tocFound && h('small', {}, 'Read from your document. Check it: indented lines are sub-headings.'),
+      h('textarea', { rows: tocFound ? 16 : 6, value: tocText, placeholder: 'One heading per line, sub-headings indented:\nGénéralités\n  Principe de vol\nModules', oninput: e => tocText = e.target.value })),
+    h('h3', { className: 'step' }, h('i', {}, '2'), 'Choose how to make the cards'),
+    h('label', { className: 'toc-field' }, h('b', {}, 'How the AI reads the document'),
+      h('select', { onchange: e => { settings.order = e.target.value; saveSettings(); } },
+        h('option', { value: 'best', selected: settings.order !== 'sequence' }, 'Optimised: the AI organises the content its own way'),
+        h('option', { value: 'sequence', selected: settings.order === 'sequence' }, 'In order: chapter by chapter, or by groups of pages'))),
+    h('div', { className: 'modes' }, cards),
+    h('p', { className: 'folder' }, h('label', { className: 'btn ghost' }, '📁 Import a whole folder', h('input', { type: 'file', webkitdirectory: true, multiple: true, hidden: true, onchange: ev => scanFolder(ev.target.files) }))),
     h('p', { className: 'folder' }, folder ? `📂 Folders are saved in “${folder.name}” ` : '📂 Also save each document as a folder on your PC: ',
       h('button', { className: 'link', onclick: chooseFolder }, folder ? 'change' : 'choose where')));
 }
 
-/* A file is "done" if the library already has it: same name, and same size when we know it. */
-const baseName = name => name.split('/').pop().toLowerCase();
-const doneIn = (docs, file, name) => docs.find(d => baseName(d.fileName) === baseName(name) && (!d.fileSize || d.fileSize === file.size));
-const CLAUDE_LIMIT = /(hit|reached) your [^·.]*limit|usage limit|rate.?limit/i;
-const SCANNED = /no readable text/i;
-const saveWaiting = items => store('meta', 'readwrite', s => items.length ? s.put({ items }, 'waiting') : s.delete('waiting'));
-const loadWaiting = async () => (await store('meta', 'readonly', s => s.get('waiting')))?.items || [];
-
-async function importFiles(mode) { // 'none', 'local' or 'plan'
-  const files = chosen; chosen = [];
-  const docs = await allDocs(), queue = [], skipped = [];
-  for (const file of files) {
-    if (!doneIn(docs, file, file.name) || confirm(`“${file.name}” is already in your library.\n\nOK: make it again. Cancel: skip it.`)) queue.push({ file, name: file.name, mode });
-    else skipped.push(file.name);
-  }
-  return runQueue(queue, skipped);
+/* A new choice starts with its own table of contents, read from the document when it has one. */
+let tocText = '', tocFound = false;
+async function chooseFiles(files) {
+  chosen = files; tocText = ''; tocFound = false; render();
+  if (files.length !== 1) return;
+  let found = '';
+  try { found = await readOutline(files[0]); } catch (e) { console.warn(e); }
+  if (chosen !== files || !found || tocText) return; // another file, or you already typed
+  tocText = found; tocFound = true; render();
 }
 
-async function runQueue(queue, skipped = []) {
-  if (busy) return;
-  // Ask for folder access now, while this click still counts as your permission.
-  try { await (await libraryFolder())?.requestPermission({ mode: 'readwrite' }); } catch { /* asked again on export */ }
-  navigator.storage?.persist?.();
-  const run = report = { done: [], skipped, failed: [], waiting: [], stopped: [], limit: '' };
-  // Files still waiting from before stay listed unless this run takes them.
-  const earlier = (await loadWaiting()).filter(w => !queue.some(q => q.name === w.name));
-  for (const [at, item] of queue.entries()) {
-    const { file, name, mode } = item;
-    if (mode === 'plan' && run.limit) { run.waiting.push(item); continue; } // Claude said stop: do not try the rest
-    jobAbort = new AbortController();
-    busy = { name: queue.length > 1 ? `${at + 1} of ${queue.length} · ${file.name}` : file.name, mode, step: 'Opening the file', phase: 0, started: Date.now() };
-    refreshJob(); render();
-    const onStep = s => { jobAbort.signal.throwIfAborted(); busy.step = s; refreshJob(); };
-    try {
-      const ext = file.name.split('.').pop().toLowerCase();
-      let pdf = ext === 'pdf' ? file : null;
-      // Old .ppt decks can only be read after PowerPoint converts them.
-      if (ext === 'ppt') { onStep('PowerPoint is converting the old .ppt file'); pdf = await slidesToPdf(file, jobAbort.signal); }
-      const readable = ext === 'ppt' ? new File([pdf], file.name.replace(/\.ppt$/i, '.pdf')) : file;
-      let doc;
-      try { doc = await readDocument(readable, false, onStep); }
-      catch (e) {
-        if (mode !== 'local' || !pdf || !SCANNED.test(e.message)) throw e;
-        doc = await readScan(pdf, settings, onStep);
-      }
-      busy.phase = 1; render();
-      if (!pdf && ext.startsWith('ppt')) {
-        onStep('PowerPoint is preparing the slide pictures');
-        try { pdf = await slidesToPdf(file, jobAbort.signal); }
-        catch (e) { jobAbort.signal.throwIfAborted(); console.warn(e); }
-      }
-      busy.phase = 2; render();
-      const result = mode === 'plan' ? await generatePlan(doc, file.name, settings, settings.language, onStep)
-        : mode === 'local' ? await generateLocal(doc, settings, settings.language, onStep)
-        : generateWithoutAI(doc, file.name);
-      busy.phase = 3; render();
-      const saved = { ...result, id: `d${Date.now()}`, fileName: name, fileSize: file.size, created: Date.now(), confidential: mode !== 'plan', progress: {} };
-      await saveSource({ id: saved.id, file, pdf, pageTexts: splitPages(doc.text) });
-      await saveDoc(saved);
-      const entry = { id: saved.id, name, mode };
-      run.done.push(entry);
-      try { await exportToFolder(saved); } catch (e) { entry.note = `saved in the app, but not in the folder (${e.message})`; }
-    } catch (e) {
-      console.error(e);
-      if (jobAbort.signal.aborted) { run.stopped = queue.slice(at).map(q => q.name); break; }
-      if (mode === 'plan' && CLAUDE_LIMIT.test(e.message)) { run.limit = e.message.replace(/^Claude Code:\s*/, ''); run.waiting.push(item); }
-      else run.failed.push({ ...item, why: SCANNED.test(e.message) ? 'Scanned pages, no text to read' : e.message, scan: SCANNED.test(e.message) && mode !== 'local' });
-    }
-  }
-  busy = null; jobAbort = null;
-  await saveWaiting([...earlier, ...run.waiting]);
-  refreshJob();
-  if (run.done.length && !run.failed.length && !run.waiting.length) toast('Your cards are ready! 🎉');
-  render();
-}
-
-async function startQueue(queue) {
-  const blocked = await readiness();
-  const stuck = queue.find(q => blocked[q.mode]);
-  if (stuck) return toast(`${MODES[stuck.mode].name}: ${blocked[stuck.mode]}.`);
-  const sent = queue.filter(q => q.mode === 'plan'), risky = sent.filter(q => q.reasons?.length).length;
-  if (sent.length && !confirm(`${sent.length} document(s) will be sent to Anthropic.${risky ? `\n\nWARNING: ${risky} of them show signs of being confidential.` : ''}\n\nThis cannot be undone. Continue?`)) return;
-  runQueue(queue);
-}
-
-function reportPanel(waiting) {
-  if (!report && !waiting.length) return null;
-  const r = report || { done: [], skipped: [], failed: [], stopped: [], limit: '' };
-  const group = (title, rows, open) => rows.length > 0 && h('details', { open }, h('summary', {}, h('b', {}, `${title} (${rows.length})`)), h('ul', {}, rows.map(x => h('li', {}, x))));
-  const reasons = [...new Set(r.failed.map(f => f.why))];
-  const scans = r.failed.filter(f => f.scan), others = r.failed.filter(f => !f.scan);
-  const button = (label, onclick, ghost) => h('button', { className: ghost ? 'btn ghost' : 'btn', onclick }, label);
-  return h('section', { className: 'panel report' },
-    h('h2', {}, '📋 Import summary'),
-    h('p', { className: 'tally' }, [`✅ ${r.done.length} made`, `⏭️ ${r.skipped.length} skipped`, `⏳ ${waiting.length} waiting`, `❌ ${r.failed.length} failed`, r.stopped.length && `⏹ ${r.stopped.length} stopped`].filter(Boolean).join('   ')),
-    waiting.length > 0 && h('div', { className: 'next' },
-      h('p', {}, h('b', {}, `${waiting.length} file(s) are waiting for Claude. `), (r.limit || 'Your Claude plan limit was reached').replace(/\.?$/, '.'), ' They are kept here, even if you close the app.'),
-      h('div', { className: 'row' },
-        button('▶️ Continue with Claude', () => startQueue(waiting)),
-        button('Do them without AI now', () => startQueue(waiting.map(w => ({ ...w, mode: 'none' }))), true),
-        button('Forget them', async () => { await saveWaiting([]); render(); }, true))),
-    group('⏳ Waiting', waiting.map(w => w.name)),
-    reasons.map(why => group(`❌ ${why}`, r.failed.filter(f => f.why === why).map(f => f.name), true)),
-    r.failed.length > 0 && h('div', { className: 'row' },
-      scans.length > 0 && button(`🔍 Read ${scans.length} scan(s) with the AI on this PC`, () => startQueue(scans.map(f => ({ ...f, mode: 'local' })))),
-      others.length > 0 && button(`🔁 Try the ${others.length} other(s) again`, () => startQueue(others), true)),
-    group('✅ Made', r.done.map(d => h('span', {}, h('button', { className: 'link', onclick: () => go('doc', { id: d.id, tab: 'summary' }) }, d.name), ` · ${MODES[d.mode].name}${d.note ? ` · ${d.note}` : ''}`))),
-    group('⏭️ Already in your library, not read again', r.skipped),
-    group('⏹ Stopped, not done', r.stopped),
-    report && button('Close summary', () => { report = null; render(); }, true));
-}
 /* ---------- ChatGPT: send the question from your app, paste the answer back ---------- */
 async function prepareChatgpt() {
   const [file] = chosen;
@@ -441,6 +361,8 @@ function chatgptPanel(p) {
         try { result = readChatgptAnswer(answer.value); }
         catch (e) { failed.textContent = e.message; failed.hidden = false; return; }
         const saved = { ...result, id: `d${Date.now()}`, fileName: p.name, created: Date.now(), confidential: false, progress: {} };
+        if (destination) place(saved, ...destination);
+        if (window.runningAgain) { window.runningAgain = false; destination = null; }
         await saveSource({ id: saved.id, file: p.file, pdf: p.name.toLowerCase().endsWith('.pdf') ? p.file : null, pageTexts: p.pageTexts });
         await saveDoc(saved); await forgetChatgpt();
         toast('Your cards are ready! 🎉'); go('doc', { id: saved.id, tab: 'summary' });
@@ -448,93 +370,6 @@ function chatgptPanel(p) {
       h('button', { className: 'btn ghost', onclick: async () => { await forgetChatgpt(); render(); } }, 'Cancel')));
 }
 
-/* ---------- a whole folder: sorted on this PC, confidential unless you say otherwise ---------- */
-const READABLE = ['pdf', 'pptx', 'ppt', 'docx', 'txt', 'md'];
-const MARKERS = [
-  [/confidenti(al|el)/i, 'says confidential'],
-  [/proprietary|propri[ée]t[ée] (de|exclusive|industrielle|intellectuelle)/i, 'says it is company property'],
-  [/diffusion (restreinte|limit[ée]e)|usage interne|internal use|restricted|do not (copy|distribute)/i, 'restricted circulation'],
-  [/ne (peu(t|vent)|doi(t|vent))[^.]{0,60}(communiqu|reproduit|copi[ée]|divulgu)/i, 'forbids sharing'],
-  [/\b(ITAR|export control|NDA)\b/i, 'export or secrecy clause'],
-  [/safran|snecma|turbomeca|\bLEAP[- ]?1|\bCFM ?56/i, 'company or engine names'],
-];
-let folderJob = null;
-
-/* Reads one file on this PC to look for signs that it is confidential. */
-async function checkRow(row) {
-  let text = '', unread = false;
-  if (row.file.name.toLowerCase().endsWith('.ppt')) unread = true;
-  else try { text = (await readDocument(row.file, false, () => {})).text; } catch { unread = true; }
-  Object.assign(row, { checked: true, unread, reasons: MARKERS.filter(([re]) => re.test(`${row.name}\n${text}`)).map(([, why]) => why) });
-}
-
-async function scanFolder(list) {
-  const all = [...list].filter(f => !f.name.startsWith('~$'));
-  const files = all.filter(f => READABLE.includes(f.name.split('.').pop().toLowerCase()));
-  if (!files.length) return toast('No PDF, PowerPoint, Word or text file in this folder.');
-  const docs = await allDocs(), waiting = new Set((await loadWaiting()).map(w => w.name));
-  const job = folderJob = { ignored: all.length - files.length, rows: [], status: '', own: 'none', shared: 'plan', showDone: false };
-  job.rows = files.map(file => {
-    const name = (file.webkitRelativePath || file.name).split('/').slice(file.webkitRelativePath ? 1 : 0).join('/');
-    const done = !!doneIn(docs, file, name);
-    return { file, name, done, waiting: waiting.has(name), reasons: [], checked: false, unread: false, public: false, include: !done };
-  });
-  render();
-  const fresh = job.rows.filter(r => !r.done); // files already done are not read again
-  for (const [i, row] of fresh.entries()) {
-    if (folderJob !== job) return; // cancelled
-    job.status = `Checking ${i + 1} of ${fresh.length} new files on this PC…`;
-    const line = document.getElementById('scan');
-    if (line) line.textContent = job.status; else render();
-    await checkRow(row);
-  }
-  job.status = '';
-  render();
-}
-
-function folderPanel(job) {
-  const cancel = h('button', { className: 'btn ghost', onclick: () => { folderJob = null; render(); } }, 'Cancel');
-  if (job.status) return h('section', { className: 'panel' }, h('h2', {}, '📁 Looking through your folder'), h('p', { id: 'scan' }, job.status), cancel);
-  const summary = h('p', {});
-  const count = () => {
-    const picked = job.rows.filter(r => r.include);
-    summary.textContent = `${picked.length} to import: ${picked.filter(r => !r.public).length} stay on this PC, ${picked.filter(r => r.public).length} marked public.`;
-  };
-  const engine = (key, label, options) => h('label', { className: 'field' }, h('b', {}, label),
-    h('select', { onchange: e => job[key] = e.target.value }, options.map(([value, text]) => h('option', { value, selected: job[key] === value }, text))));
-  const line = r => h('div', { className: 'file-row' },
-    h('label', {}, h('input', { type: 'checkbox', checked: r.include, onchange: async e => {
-      r.include = e.target.checked;
-      if (r.include && !r.checked) { await checkRow(r); return render(); }
-      count();
-    } }), h('b', {}, r.name)),
-    h('small', { className: r.reasons.length ? 'flag' : 'muted' }, [r.done && 'already done', r.waiting && 'was waiting for Claude', r.unread && 'could not be checked', r.reasons.join(', ') || (r.checked && !r.unread && 'no warning sign found')].filter(Boolean).join(' · ')),
-    h('label', { className: 'pub' }, h('input', { type: 'checkbox', checked: r.public, disabled: r.unread || !r.checked, onchange: e => { r.public = e.target.checked; count(); } }), 'public'));
-  const fresh = job.rows.filter(r => !r.done), done = job.rows.filter(r => r.done);
-  count();
-  return h('section', { className: 'panel' },
-    h('h2', {}, '📁 Check before importing'),
-    h('p', {}, h('b', {}, `${fresh.length} new, ${done.length} already done.`), ' Every file is treated as confidential. Tick “public” only for documents you may send outside: a file without a warning sign can still be confidential.'),
-    job.ignored > 0 && h('p', { className: 'muted' }, `${job.ignored} other files (pictures, programs, old .doc…) are left out.`),
-    fresh.length > 0 && h('div', { className: 'file-list' }, fresh.map(line)),
-    done.length > 0 && h('details', { open: job.showDone, ontoggle: e => job.showDone = e.target.open }, h('summary', {}, `Already done (${done.length}): tick one only to make it again`), h('div', { className: 'file-list' }, done.map(line))),
-    engine('own', 'Confidential files (stay on this PC)', [['none', 'No AI: fast, your own text'], ['local', 'AI on this PC: better, also reads scans, slower']]),
-    engine('shared', 'Files you marked public', [['plan', 'Claude, your plan (sent to Anthropic)'], ['none', 'No AI'], ['local', 'AI on this PC']]),
-    summary,
-    h('p', { className: 'muted' }, 'Keep the app open. Files already done are never read again unless you tick them.'),
-    h('div', { className: 'row' }, h('button', { className: 'btn', onclick: async () => {
-      const queue = job.rows.filter(r => r.include).map(r => ({ file: r.file, name: r.name, mode: r.public ? job.shared : job.own, reasons: r.reasons }));
-      if (!queue.length) return toast('Nothing new to import.');
-      const skipped = job.rows.filter(r => r.done && !r.include).map(r => r.name);
-      const blocked = await readiness();
-      const stuck = queue.find(q => blocked[q.mode]);
-      if (stuck) return toast(`${MODES[stuck.mode].name}: ${blocked[stuck.mode]}.`);
-      const sent = queue.filter(q => q.mode === 'plan'), risky = sent.filter(q => q.reasons.length).length;
-      if (sent.length && !confirm(`${sent.length} document(s) will be sent to Anthropic.${risky ? `\n\nWARNING: ${risky} of them show signs of being confidential.` : ''}\n\nThis cannot be undone. Continue?`)) return;
-      folderJob = null;
-      runQueue(queue, skipped);
-    } }, '▶️ Start'), cancel));
-}
 /* ---------- categories: the folder a document came from, or your own choice ---------- */
 function categoryOf(d) {
   if (d.category) return d.category;
@@ -545,103 +380,50 @@ function categoryOf(d) {
     .replace(/(\p{Ll})(\p{Lu}\p{Ll})/gu, '$1 $2').trim();
   return name || 'General';
 }
-let shownCategory = '';
-
-/* ---------- library ---------- */
-async function libraryView() {
-  const [docs, folder] = await Promise.all([allDocs(), libraryFolder()]);
-  const list = [...docs.sort((a, b) => b.created - a.created), DEMO];
-  const due = docs.reduce((n, d) => n + d.flashcards.filter((_, k) => isDue(d, k)).length, 0);
-  const stat = (n, label) => h('div', { className: 'stat' }, h('b', {}, n), h('span', {}, label));
-  const tiles = list.map((d, i) => h('button', { className: 'book', style: `--c:${COLORS[i % COLORS.length]}`, onclick: () => go('doc', { id: d.id, tab: 'summary' }) },
-    h('span', { className: 'cover' }, h('span', {}, d.emoji)),
-    h('span', { className: 'book-body' },
-      badge(modeOf(d)),
-      h('span', { className: 'category' }, categoryOf(d)),
-      h('b', {}, d.title),
-      h('small', {}, d.id === 'demo' ? 'Built-in example' : `${d.fileName} · ${new Date(d.created).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`),
-      h('span', { className: 'counts' }, `${d.fiches.length} cards · ${d.flashcards.length} flashcards · ${d.quiz.length} quiz`),
-      h('span', { className: 'meter' }, h('i', { style: `width:${mastery(d)}%` })),
-      h('small', {}, `${mastery(d)}% mastered`))));
-  return [
-    h('section', { className: 'hero' },
-      h('div', {}, h('h1', {}, 'Learn something today'), h('p', {}, 'Turn your documents into cards, mind maps and quizzes, and always keep the source one click away.')),
-      h('div', { className: 'stats' }, stat(docs.length, 'documents'), stat(docs.reduce((n, d) => n + d.fiches.length, 0), 'cards'), stat(due, 'flashcards to review'))),
-    busy ? null : reportPanel(await loadWaiting()),
-    await importPanel(folder),
-    h('h2', { className: 'section-title' }, 'My library'),
-    shelves(list, tiles),
-    syncPanel(),
-    backupButtons(),
-  ];
-}
-
-/* The shelf, grouped by category, with a filter and a search. */
-function shelves(list, tiles) {
-  const names = [...new Set(list.map(categoryOf))].sort((a, b) => (a === 'Example') - (b === 'Example') || a.localeCompare(b));
-  if (!names.includes(shownCategory)) shownCategory = '';
-  let query = '';
-  const groups = names.map(name => {
-    const ids = list.map((d, i) => categoryOf(d) === name ? i : -1).filter(i => i >= 0);
-    const title = h('h3', { className: 'category-title' }, name, h('small', {}, ids.length));
-    return { name, ids, el: h('section', {}, title, h('div', { className: 'shelf' }, ids.map(i => tiles[i]))) };
-  });
-  const chips = ['', ...names].map(name => h('button', { className: 'chip', onclick: () => { shownCategory = name; apply(); } },
-    name ? `${name} (${list.filter(d => categoryOf(d) === name).length})` : `All (${list.length})`));
-  function apply() {
-    chips.forEach((c, i) => c.classList.toggle('on', ['', ...names][i] === shownCategory));
-    for (const g of groups) {
-      for (const i of g.ids) tiles[i].hidden = query && ![list[i].title, list[i].fileName, ...list[i].fiches.map(f => f.title)].join(' ').toLowerCase().includes(query);
-      g.el.hidden = (shownCategory && g.name !== shownCategory) || g.ids.every(i => tiles[i].hidden);
-    }
-  }
-  apply();
-  return h('div', {},
-    h('input', { type: 'search', className: 'search', placeholder: 'Search a document or a topic…', 'aria-label': 'Search the library', oninput: e => { query = e.target.value.trim().toLowerCase(); apply(); } }),
-    h('div', { className: 'topics' }, chips),
-    groups.map(g => g.el));
-}
-
 /* ---------- one document ---------- */
 async function docView() {
   const d = await getDoc(route.id);
   if (!d) { go('library'); return []; }
-  const source = d.id === 'demo' ? null : await getSource(d.id);
+  if (d.friseSpec) window.shortDates?.(d);
+  let source = d.id === 'demo' ? null : await getSource(d.id);
+  const here = !!(source?.file || source?.pdf); // is the original on this device?
+  if (!here && d.id !== 'demo') await originals.list();
+  const remote = !here && originals.has(d.id);
+  if (remote) source ||= { id: d.id, pageTexts: [] };
+  if (!here && !remote && d.id !== 'demo') autoAttach(d); // not awaited: the page shows at once
+  if (d.timeline && !['frise', 'cards', 'quiz'].includes(route.tab)) route.tab = 'frise';
+  if (d.maps && route.tab !== 'quiz') route.tab = 'maps';
+  else if (d.friseSpec && ['summary', 'map'].includes(route.tab)) route.tab = 'frise';
   const tab = (id, icon, label) => h('button', { className: route.tab === id ? 'tab on' : 'tab', onclick: () => go('doc', { id: d.id, tab: id }) }, h('span', {}, icon), label);
-  const body = { summary: summaryTab, map: mapTab, fiches: fichesTab, cards: cardsTab, quiz: quizTab }[route.tab](d, source);
+  const body = { summary: summaryTab, map: mapTab, fiches: fichesTab, cards: cardsTab, quiz: quizTab, frise: window.friseTab, maps: window.mapsTab }[route.tab](d, source);
   return [
     h('button', { className: 'link back', onclick: () => go('library') }, '← My library'),
-    h('section', { className: 'title-block' },
-      h('span', { className: 'title-emoji' }, d.emoji),
-      h('div', {}, badge(modeOf(d)), h('h1', {}, d.title),
-        h('p', { className: 'muted' }, `${d.fileName} · ${d.engine}${d.cost ? ` · about $${d.cost.toFixed(2)} of tokens` : ''}`),
-        d.id !== 'demo' && h('p', {}, 'Category: ', h('b', {}, categoryOf(d)), ' ', h('button', { className: 'link', onclick: async () => {
-          const name = prompt('Category for this document:', categoryOf(d));
-          if (name === null) return;
-          d.category = name.trim(); d.categoryAt = Date.now(); await saveDoc(d); render();
-        } }, 'change')))),
-    d.id !== 'demo' && !source && attachNotice(d),
-    h('div', { className: 'tabs' }, tab('summary', '📝', 'Summary'), tab('map', '🗺️', 'Mind map'), tab('fiches', '🃏', 'Cards'), tab('cards', '🔁', 'Flashcards'), tab('quiz', '🎮', 'Quiz')),
-    body,
+    Object.assign(h('section', { className: 'title-block' }, h('h1', {}, d.title)), { hold: d.id === 'demo' ? null : () => actionSheet(d.title, [['Move to another folder', () => moveSheet(d)]]) }),
+    await docTop(d, here, remote),
+    h('div', { className: 'tabs' }, d.timeline ? [tab('frise', '📅', 'Dates'), tab('cards', '🔁', 'Flashcards'), tab('quiz', '🎮', 'Quiz')] : d.maps ? [tab('maps', '🗺️', 'Mind maps'), tab('quiz', '🎮', 'Quiz')] : [d.friseSpec && window.hasFrise?.(d, source) && tab('frise', '📅', 'Dates'), !d.friseSpec && tab('summary', '📝', 'Summary'), !d.friseSpec && tab('map', '🗺️', 'Mind map'), tab('fiches', '🃏', 'Cards'), tab('cards', '🔁', 'Flashcards'), tab('quiz', '🎮', 'Quiz'), !d.friseSpec && d.id !== 'demo' && tab('frise', '📅', 'Dates')]),
+    route.tab === 'summary' ? body : h('div', { className: 'reading-zone' }, body),
+    docAbout(d),
   ];
 }
 
-/* Documents imported before the source was kept: attach the file, without running the AI again. */
-function attachNotice(d) {
-  const input = h('input', { type: 'file', accept: '.pdf,.pptx,.ppt', hidden: true, onchange: async () => {
-    const file = input.files[0];
-    if (!file) return;
-    toast('Reading the file…');
-    try {
-      let pdf = isPdfName(file.name) ? file : null;
-      try { pdf ||= await slidesToPdf(file); } catch (e) { console.warn(e); }
-      const text = await readDocument(isPdfName(file.name) || !/\.ppt$/i.test(file.name) ? file : new File([pdf], 'deck.pdf'), false);
-      await saveSource({ id: d.id, file, pdf, pageTexts: splitPages(text.text) });
-      toast('Source attached.'); render();
-    } catch (e) { toast(e.message); }
-  } });
-  return h('p', { className: 'notice' }, 'The original file of this document was not kept. ',
-    h('label', { className: 'link' }, `Attach ${d.fileName}`, input), ' to read the source beside your cards.');
+/* Under the title: your progress, then in smaller print the original file. */
+async function docTop(d, here, remote) {
+  if (d.id !== 'demo') await getTree(await allDocs()); // needed by docAbout, at the bottom
+  const file = d.id === 'demo' || d.friseSpec || d.noSource ? null
+    : here ? ['Original on this device']
+    : remote ? ['Original on your NAS. ', h('button', { className: 'link', onclick: () => originals.keep(d) }, 'Keep it on this device')]
+    : ['Original not attached. ', originalFinder(d, await getSource(d.id), render)];
+  return h('section', { className: 'doc-top' },
+    !d.maps && !d.timeline && h('div', { className: 'read-state', id: 'read-state' }, bar('Reading', readPercent(d), 'reading'), bar('Learning', mastery(d), 'learning'), h('small', {}, timesRead(d))),
+    file && h('p', { className: 'file-line' }, file),
+    d.id !== 'demo' && !d.noSource && !d.maps && !d.friseSpec && h('p', { className: 'file-line' }, h('button', { className: 'link', onclick: () => window.runAgain(d) }, '🔄 Run again as a new upload')));
+}
+
+/* At the very bottom, on one line: how the cards were made, from which file, and where they are filed. */
+function docAbout(d) {
+  const about = [modeOf(d) === 'demo' ? 'Example' : MODES[modeOf(d)]?.name, d.fileName, d.engine,
+    d.cost ? `about $${d.cost.toFixed(2)} of tokens` : '', d.id !== 'demo' ? `In: ${folderName(categoryOf(d), subOf(d))}` : ''].filter(Boolean).join(' · ');
+  return h('p', { className: 'meta-line', title: about }, about);
 }
 
 function download(name, text) {
@@ -650,23 +432,50 @@ function download(name, text) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+/* Take-away lines are cleaned at display time only; the saved document is never changed. */
+function cleanTakeaways(list) {
+  const seen = new Set();
+  return list.map(t => String(t)
+    .replace(/^[\s•▪●◦*–—-]+/, '')
+    .replace(/^(?:(?:slide|page)\s*)?\d+(?:\.\d+)*\s*[.)\-–:]\s*/i, '')
+    .replace(/^\d+(?:\.\d+)*\s+(?=\p{Lu})/u, '')
+    .replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)/g, '')
+    .replace(/(\p{L}{3,}[^\d]*?)(?<!(?:^|\s)\p{Lu}{1,5})\s+\d{1,3}\s*$/u, '$1')
+    .trim())
+    .filter(t => {
+      const key = t.toLowerCase();
+      if (!/\p{L}{3}/u.test(t) || /[\u0000-\u001f]|©/.test(t) || /\d{1,2}[\/. -]\d{1,2}[\/. -]\d{2,4}/.test(t) || seen.has(key)) return false;
+      return seen.add(key);
+    });
+}
+
+function takeawayBlock(d) {
+  const on = localStorage.getItem('fichette-clean') !== 'off';
+  const list = on ? cleanTakeaways(d.takeaways) : d.takeaways;
+  return [
+    h('div', { className: 'take-head' }, h('h3', {}, 'What to take away'),
+      h('button', { className: on ? 'chip on' : 'chip', 'aria-pressed': String(on), onclick: () => { localStorage.setItem('fichette-clean', on ? 'off' : 'on'); render(); } }, on ? 'Filter: on' : 'Filter: off')),
+    list.length ? h('ul', { className: 'takeaways' }, list.map(t => h('li', {}, t))) : h('p', { className: 'muted' }, 'Nothing left after filtering.'),
+  ];
+}
+
 function summaryTab(d, source) {
-  return h('section', { className: 'panel' },
+  return h('div', {}, h('section', { className: 'panel' },
     h('p', { className: 'lead' }, d.summary),
-    h('h3', {}, 'What to take away'), h('ol', { className: 'takeaways' }, d.takeaways.map(t => h('li', {}, t))),
-    h('div', { className: 'row' },
-      h('button', { className: 'btn', onclick: () => go('doc', { id: d.id, tab: 'fiches' }) }, '🃏 Read the cards'),
-      source && h('button', { className: 'btn ghost', onclick: () => showSource(d, source, 1) }, '📖 Read the original'),
+    takeawayBlock(d)),
+    h('div', { className: 'doc-actions' },
+      h('button', { className: 'btn', onclick: () => go('doc', { id: d.id, tab: 'fiches' }) }, h('span', {}, '🃏'), 'Read the cards'),
+      source && h('button', { className: 'btn ghost', onclick: () => showSource(d, source, 1) }, h('span', {}, '📖'), 'Read the original'),
       d.id !== 'demo' && h('button', { className: 'btn ghost', onclick: async () => {
         try { toast(await exportToFolder(d) ? 'Folder updated.' : 'Choose a library folder first (on My library).'); }
         catch (e) { toast(e.message); }
-      } }, '📂 Save folder again'),
+      } }, h('span', {}, '📂'), 'Save folder again'),
       d.id !== 'demo' && h('button', { className: 'btn ghost', onclick: async () => {
         if (!confirm(`Remove “${d.title}” from the app? The folder on your disk is kept.`)) return;
         await setMeta('removed', [...await getMeta('removed', []), d.id]);   // so sync does not bring it back
         await store('files', 'readwrite', s => s.delete(d.id));
         await store('docs', 'readwrite', s => s.delete(d.id)); go('library');
-      } }, '🗑️ Remove from app')));
+      } }, h('span', {}, '🗑️'), 'Remove from app')));
 }
 
 function mapTab(d) {
@@ -694,8 +503,9 @@ function fichesTab(d, source) {
     const refs = sourceList(d, f.source_ids);
     return h('article', { className: 'fiche', id: `fiche-${i}`, style: `--c:${COLORS[i % COLORS.length]}` },
       h('header', {},
-        h('span', { className: 'fiche-emoji' }, f.emoji),
-        h('div', {}, h('small', {}, `Card ${i + 1} of ${d.fiches.length} · ${mode === 'demo' ? 'Example' : MODES[mode].icon + ' ' + MODES[mode].name}`), h('h2', {}, f.title))),
+        d.id !== 'demo' && h('button', { className: 'chip mark', onclick: () => mark(i), title: 'Read / not read', 'aria-label': `Read: ${f.title}` }),
+        h('h2', {}, f.title),
+        h('small', { title: `Card ${i + 1} of ${d.fiches.length}` }, `${i + 1}/${d.fiches.length}`)),
       h('div', { className: 'fiche-body' },
         h('p', { className: 'essence' }, f.essence),
         h('ul', {}, f.key_points.map(k => h('li', {}, k))),
@@ -708,13 +518,13 @@ function fichesTab(d, source) {
           section('example', 'Example', f.example),
           refs.length > 0 && h('div', { className: 'section' }, h('h4', {}, 'References'), h('ul', {}, refs.map(s =>
             h('li', {}, /^https?:\/\//.test(s.url) ? h('a', { href: s.url, target: '_blank', rel: 'noreferrer noopener' }, s.title) : s.title)))))),
-      pages.length > 0 && h('footer', {},
-        h('span', {}, guessed ? '📖 Probably here:' : '📖 Read in the source:'),
-        pages.slice(0, 8).map(n => h('button', { className: 'chip', onclick: () => showSource(d, source, n, pages) }, `${unitOf(d.fileName)} ${n}`))));
+      h('footer', {},
+        pages.length > 0 && [h('span', { title: guessed ? 'Pages found by matching words' : 'Pages given for this card' }, guessed ? '📖 The source (?)' : '📖 The source'),
+          pages.slice(0, 8).map(n => h('button', { className: 'chip', onclick: () => showSource(d, source, n, pages) }, `${unitOf(d.fileName) === 'Page' ? 'p' : unitOf(d.fileName)} ${n}`))]));
   });
-  const jump = h('nav', { className: 'topics', 'aria-label': 'Topics' }, d.fiches.map((f, i) =>
-    h('button', { className: 'chip', onclick: () => cards[i].scrollIntoView({ behavior: 'smooth', block: 'start' }) }, `${f.emoji} ${f.title}`)));
-  return [jump, h('div', { className: 'fiches' }, cards)];
+  if (d.id !== 'demo') cards.forEach((card, i) => { card.querySelector('header').hold = () => actionSheet(d.fiches[i].title, [['Edit', () => editCard(d, i)], card.moveTo, ['Delete', () => deleteCard(d, i)]]); });
+  const mark = d.id === 'demo' ? () => {} : trackReading(d, cards);
+  return [titleList(d, cards), h('div', { className: 'fiches' }, cards)];
 }
 
 const shuffled = list => {
@@ -778,10 +588,8 @@ function quizTab(d) {
   const area = h('div', { className: 'study' });
   d.quizStats ||= {};
   let round, i, score, mistakes;
-  // Missed questions come first, then the ones seen least; ties are random.
-  const pick = () => shuffled(questions.map((_, n) => n))
-    .sort((a, b) => (d.quizStats[b]?.missed || 0) - (d.quizStats[a]?.missed || 0) || (d.quizStats[a]?.seen || 0) - (d.quizStats[b]?.seen || 0))
-    .slice(0, ROUND);
+  // Each round is ten questions drawn at random.
+  const pick = () => shuffled(questions.map((_, n) => n)).slice(0, ROUND);
   const start = list => { round = shuffled(list); i = 0; score = 0; mistakes = []; next(); };
   const next = () => {
     if (i >= round.length) {
@@ -823,14 +631,18 @@ async function settingsView() {
   const input = (key, type) => h('input', { type, value: settings[key], autocomplete: 'off', onchange: e => { settings[key] = e.target.value.trim(); saveSettings(); toast('Saved'); } });
   return [
     h('h1', {}, 'Settings'),
-    h('section', { className: 'panel' }, h('h2', {}, '✨ Claude, your plan (on your laptop)'),
+    h('section', { className: 'panel' }, h('h2', {}, 'Claude, your plan (on your laptop)'),
       field('Model', select('model', [['claude-opus-5-6', 'Opus 5.6 — best quality'], ['claude-sonnet-5-6', 'Sonnet 5.6 — lighter on your limit'], ['claude-haiku-5-5', 'Haiku 5.5 — lightest on your limit']])),
       field('Research references on the web', h('input', { type: 'checkbox', checked: settings.research, onchange: e => { settings.research = e.target.checked; saveSettings(); } }), 'Uses more of your plan limit.')),
-    h('section', { className: 'panel' }, h('h2', {}, '🔒 AI on this PC (confidential documents)'),
-      h('p', {}, local ? `✅ Ollama is running (${local.length} model(s) installed).` : '❌ Ollama is not reachable. Start Ollama from the Windows Start menu, then reload this page.'),
+    h('section', { className: 'panel' }, h('h2', {}, 'AI on this PC (confidential documents)'),
+      !local && canStartOllama() && h('p', {}, h('button', { className: 'btn', onclick: async () => { if (await startOllama()) render(); } }, 'Start Ollama')),
+      h('p', {}, local ? `Ollama is running (${local.length} model(s) installed).` : 'Ollama is not reachable. Start Ollama from the Windows Start menu, then reload this page.'),
       field('Model', local?.length ? select('localModel', local.map(m => [m, m])) : input('localModel', 'text'))),
-    h('section', { className: 'panel' }, h('h2', {}, '🗣️ Language of the cards'),
+    h('section', { className: 'panel' }, h('h2', {}, 'Language of the cards'),
       select('language', [['auto', 'Same as the document'], ['French', 'French'], ['English', 'English']])),
+    appearancePanel(),
+    h('div', { 'data-sec': '' }, syncPanel()),
+    await dataPanel(),
   ];
 }
 
