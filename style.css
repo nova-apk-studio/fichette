@@ -936,3 +936,8 @@ body.night .maker :is(input, textarea, select) { background: #202955; }
 
 .new-timeline { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
 .new-timeline h3, .new-timeline p { margin: 0; }
+
+/* The ways of reading a document on one line, their state at the same height. */
+.modes { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mode > :last-child { margin-top: auto; }
+@media (max-width: 600px) { .modes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

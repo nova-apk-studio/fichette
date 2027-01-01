@@ -467,7 +467,7 @@ async function uploadView() {
         placeSelect(cats, destination ? JSON.stringify(destination) : '', (cat, sub) => { destination = [cat, sub]; }, 'Automatic (from the folder)')),
       await importPanel(folder),
       h('div', { className: 'panel new-timeline' },
-        h('div', {}, h('h3', {}, 'Create a timeline without a document'), h('p', {}, 'By hand, automatic or with AI.')),
+        h('div', {}, h('h3', {}, 'Create a timeline'), h('p', {}, 'By hand, automatic or with AI.')),
         h('button', { className: 'btn', onclick: () => window.newTimeline() }, '+ Timeline'))),
     docs.length > 0 && h('div', { className: 'two', 'data-sec': '' }, table('By means of creation', d => MODE_NAMES[modeOf(d)]), table('By category', categoryOf)),
   ];
