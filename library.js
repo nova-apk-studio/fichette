@@ -433,7 +433,6 @@ async function libraryView() {
     results,
     h('div', { className: 'dock' },
       add,
-      h('button', { onclick: () => window.newTimeline() }, '+ Timeline'),
       h('button', { className: managing ? 'on' : '', onclick: async () => { managing = !managing; await render(); document.querySelector('.manager')?.scrollIntoView({ behavior: 'smooth' }); } }, 'Organise'),
       h('button', { className: selecting ? 'on' : '', onclick: () => { selecting = !selecting; selected.clear(); render(); } }, 'Select to move')),
   ];
@@ -466,7 +465,10 @@ async function uploadView() {
       !busy && reportPanel(await loadWaiting()),
       !busy && h('p', { className: 'destination' }, 'Put new documents in: ',
         placeSelect(cats, destination ? JSON.stringify(destination) : '', (cat, sub) => { destination = [cat, sub]; }, 'Automatic (from the folder)')),
-      await importPanel(folder)),
+      await importPanel(folder),
+      h('div', { className: 'panel new-timeline' },
+        h('div', {}, h('h3', {}, 'Create a timeline without a document'), h('p', {}, 'By hand, automatic or with AI.')),
+        h('button', { className: 'btn', onclick: () => window.newTimeline() }, '+ Timeline'))),
     docs.length > 0 && h('div', { className: 'two', 'data-sec': '' }, table('By means of creation', d => MODE_NAMES[modeOf(d)]), table('By category', categoryOf)),
   ];
 }

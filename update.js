@@ -1,7 +1,7 @@
 /* Tells you when a newer Fichette is on the NAS. Publish a change: raise the number here, in version.json and in sw.js. */
 'use strict';
 (() => {
-  const RUNNING = 63;
+  const RUNNING = 64;
   const local = location.hostname === 'localhost'; // the copy on your PC takes its files from the NAS
 
   function banner(text, label, run) {
